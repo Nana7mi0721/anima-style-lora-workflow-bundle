@@ -37,7 +37,8 @@ sys.path.insert(0, str(BUNDLE / "python"))
 
 from animasl import config, net  # noqa: E402
 from animasl.curate import _ssim_arr  # noqa: E402
-from animasl.families import _local_diff, _signature, cmd_families  # noqa: E402
+from animasl.families import _local_diff, _sign_table, _signature, cmd_families  # noqa: E402
+from animasl.imgcache import ImageCache  # noqa: E402
 
 HOME_ROOT = Path(os.environ.get("ANIMASL_TEST_HOME", "E:/LoRA_Train"))
 KEEP = os.environ.get("ANIMASL_TEST_KEEP") == "1"
@@ -175,6 +176,82 @@ def guard_case() -> None:
             shutil.rmtree(ds.root, ignore_errors=True)
 
 
+def signature_case() -> None:
+    """签名表并行/缓存等价，且只对原图做一次 256 缩放。"""
+    print("\n[签名：等价 / 缓存]")
+    root = HOME_ROOT if (HOME_ROOT / "datasets").is_dir() else Path(tempfile.mkdtemp(
+        prefix="_famhome_"))
+    base = Path(tempfile.mkdtemp(prefix="_famsig_", dir=root / "datasets"))
+    ds = config.Config.load(home=str(root)).dataset(base.name)
+    try:
+        ds.ensure_dirs()
+        files = []
+        for i, seed in enumerate((41, 42, 43, 44)):
+            path = ds.images_dir / f"s{i}.png"
+            scene(seed=seed, size=320).save(path)
+            files.append(path)
+
+        sequential = [_signature(path) for path in files]
+        parallel = _sign_table(files)
+
+        def same(a, b) -> bool:
+            return (a is not None and b is not None
+                    and a[2] == b[2] and a[3] == b[3]
+                    and np.array_equal(a[0], b[0])
+                    and np.array_equal(a[1], b[1]))
+
+        check(all(same(a, b) for a, b in zip(sequential, parallel)),
+              "并行签名表与逐张签名完全一致（顺序、数组、pHash）")
+
+        sizes: list[tuple[int, int]] = []
+        original_resize = Image.Image.resize
+
+        def counting_resize(self, size, *args, **kwargs):
+            sizes.append(tuple(size))
+            return original_resize(self, size, *args, **kwargs)
+
+        Image.Image.resize = counting_resize
+        try:
+            one = _signature(files[0])
+        finally:
+            Image.Image.resize = original_resize
+        check(sizes[:3] == [(256, 256), (64, 64), (32, 32)]
+              and sizes.count((256, 256)) == 1,
+              f"只对原图缩一次 256，再从它降到 64/32（{sizes}）")
+
+        from animasl.curate import _phash as curate_phash  # noqa: E402
+
+        check(one[3] == curate_phash(files[0]),
+              "families pHash 与 curate/_phash 同口径（缓存可跨阶段复用）")
+
+        with ImageCache(ds) as cache:
+            cached_first = _sign_table(files, cache=cache)
+            check(all(same(a, b) for a, b in zip(sequential, cached_first)),
+                  "写入缓存后的签名与无缓存完全一致")
+            check(all((cache.get(path, with_signature=True) or {}).get("sig256")
+                      for path in files),
+                  "缓存行保存了 sig256（下次跳过解码）")
+
+        with ImageCache(ds) as cache:
+            original_open = Image.open
+
+            def should_not_open(*_args, **_kwargs):
+                raise AssertionError("sig256 命中时不应再解码")
+
+            Image.open = should_not_open
+            try:
+                cached_second = _sign_table(files, cache=cache)
+            finally:
+                Image.open = original_open
+            check(all(same(a, b) for a, b in zip(sequential, cached_second)),
+                  "第二次全部命中 sig256：不解码且签名不变")
+    finally:
+        if KEEP:
+            print(f"[families-offline] 保留现场 {ds.root}")
+        else:
+            shutil.rmtree(ds.root, ignore_errors=True)
+
+
 def main() -> int:
     root = HOME_ROOT
     if not (root / "datasets").is_dir():
@@ -283,6 +360,7 @@ def main() -> int:
             shutil.rmtree(ds.root, ignore_errors=True)
 
     guard_case()
+    signature_case()
 
     print(f"\n[families-offline] {checks - len(errors)}/{checks} 项通过")
     if errors:

@@ -115,6 +115,12 @@ DEFAULTS: dict[str, Any] = {
     "proxy_candidates": ["", "http://127.0.0.1:7897", "http://127.0.0.1:7890",
                          "http://127.0.0.1:10809", "http://127.0.0.1:1080"],
     "prefer_proxy_hosts": ["pawchive.pw", "n1.pawchive.pw", "n2.pawchive.pw", "exhentai.org", "e-hentai.org"],
+    # 网络并发与缓存。concurrency=1 时退回串行；代理探测结果按 host 缓存在
+    # <runtimeDir>/proxy_cache.json，默认 30 分钟过期。
+    "net": {
+        "concurrency": 4,
+        "proxy_cache_ttl_minutes": 30,
+    },
     "cookies_file": "",          # netscape cookies.txt used by gallery-dl style sources
     # curl 兜底（Cloudflare 挑战 requests 时改走 curl）用的 UA；空 = 内置的
     # "animasl/0.1 (+curl)"。千万别填浏览器 UA：那正好会触发 danbooru 的挑战。

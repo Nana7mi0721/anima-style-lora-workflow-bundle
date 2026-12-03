@@ -38,13 +38,17 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .curate import (_hamming, _ssim_arr, load_meta, load_rename_map,
                      record_excluded, write_csv)
+from .imgcache import ImageCache
+from .progress import emit as progress_emit
 
 try:
     from PIL import Image, ImageOps
@@ -104,18 +108,33 @@ def _phash(tiny: "np.ndarray") -> int:
     return out
 
 
-def _signature(path: Path):
+def _signature(path: Path, cache: ImageCache | None = None):
     """(256 去均值 L2 签名, 64x64 灰度, (宽, 高), pHash)；读不出来给 None。
 
     三样都从**同一次解码**里拿：分开算等于把图读两遍，500 张时白等十几秒。
+    先缩到 256，再从这一张级联到 64 / 32（与 curate/_fingerprint 同一口径，
+    缓存行可以在 dedup / families 之间直接复用）。
     """
+    if cache is not None and cache.enabled:
+        rec = cache.get(path, with_signature=True)
+        sig = rec.get("sig256") if rec else None
+        small_blob = rec.get("small_64x64_bytes") if rec else None
+        if (rec and sig and len(sig) == N * N * 4
+                and small_blob and len(small_blob) == SMALL * SMALL
+                and rec.get("phash") is not None
+                and rec.get("width") and rec.get("height")):
+            return (np.frombuffer(sig, dtype=np.float32).copy(),
+                    np.frombuffer(small_blob, dtype=np.uint8).reshape(SMALL, SMALL).copy(),
+                    (int(rec["width"]), int(rec["height"])),
+                    int(rec["phash"]))
     try:
         with Image.open(path) as im:
             gray = ImageOps.exif_transpose(im).convert("L")
             size = (gray.width, gray.height)
-            big = np.array(gray.resize((N, N), Image.BILINEAR), dtype=np.float32).ravel()
-            small = np.array(gray.resize((SMALL, SMALL), Image.LANCZOS), dtype=np.uint8)
-            tiny = np.array(gray.resize((HASH, HASH), Image.LANCZOS), dtype=np.float32)
+            mid = gray.resize((N, N), Image.BILINEAR)
+            big = np.array(mid, dtype=np.float32).ravel()
+            small = np.array(mid.resize((SMALL, SMALL), Image.LANCZOS), dtype=np.uint8)
+            tiny = np.array(mid.resize((HASH, HASH), Image.LANCZOS), dtype=np.float32)
     except Exception as exc:
         print(f"  ! 读不出 {path.name}：{exc}")
         return None
@@ -123,7 +142,11 @@ def _signature(path: Path):
     norm = float(np.linalg.norm(big))
     if norm > 0:
         big /= norm
-    return big, small, size, _phash(tiny)
+    phash = _phash(tiny)
+    if cache is not None and cache.enabled:
+        cache.set(path, width=int(size[0]), height=int(size[1]), phash=phash,
+                  small_64x64_bytes=small.tobytes(), sig256=big.tobytes())
+    return big, small, size, phash
 
 
 # --------------------------------------------------------------------------
@@ -267,12 +290,23 @@ def _row_for(path: Path, meta: dict, renamed: dict) -> dict:
     return meta.get(path.name) or renamed.get(path.name) or {}
 
 
-def _sign_table(files: list[Path]) -> list:
-    out = []
-    for i, path in enumerate(files, 1):
-        out.append(_signature(path))
-        if i % 50 == 0 or i == len(files):
-            print(f"  签名 {i}/{len(files)}")
+def _sign_table(files: list[Path], cache: ImageCache | None = None) -> list:
+    if not files:
+        return []
+
+    def work(path: Path):
+        return _signature(path, cache=cache)
+
+    workers = max(1, min(8, os.cpu_count() or 4))
+    if len(files) == 1 or workers == 1:
+        out = [work(path) for path in files]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            out = list(pool.map(work, files))     # executor.map preserves order
+    for i, _ in enumerate(out, 1):
+        if i % 50 == 0 or i == len(out):
+            print(f"  签名 {i}/{len(out)}")
+            progress_emit(i, len(out), "sign")
     return out
 
 
@@ -378,7 +412,11 @@ def _walk(ds, files: list[Path], labels: list[str],
     declared = [_declared(labels[i], _row_for(path, meta, renamed), parents)
                 for i, path in enumerate(files)]
 
-    sigs = _sign_table(files)
+    cache = ImageCache(ds)
+    try:
+        sigs = _sign_table(files, cache=cache)
+    finally:
+        cache.close()
     pairs = _vision_pairs(declared, sigs, corr)
     uf = _UF(len(files))
     first: dict[str, int] = {}

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from urllib.parse import urlencode, urlparse
 
 try:
     import requests
+    from requests.adapters import HTTPAdapter
 except Exception as exc:  # pragma: no cover
     raise SystemExit("[animasl] the 'requests' package is required for network stages") from exc
 
@@ -26,7 +28,153 @@ UA = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
+PROXY_CACHE_FILE = "proxy_cache.json"
+PROXY_CACHE_TTL = 30 * 60
+POOL_SIZE = 16
+
 _PROBE_CACHE: dict[str, Any] = {"proxy": "__unset__"}
+_PROBE_CACHE_LOCK = threading.RLock()
+
+
+def _cfg_get(cfg, key: str, default: Any = None) -> Any:
+    """Read one config value without assuming a concrete Config class."""
+    try:
+        return cfg.get(key, default) if cfg is not None else default
+    except Exception:
+        return default
+
+
+def proxy_cache_path() -> Path:
+    """Runtime path for the cross-process proxy probe cache."""
+    try:
+        from .config import runtime_dir
+        return runtime_dir() / PROXY_CACHE_FILE
+    except Exception:
+        return Path.home() / ".animasl" / PROXY_CACHE_FILE
+
+
+def _proxy_cache_ttl(cfg) -> float:
+    """TTL in seconds.  `net.proxy_cache_ttl_minutes` is the preferred knob."""
+    net_cfg = _cfg_get(cfg, "net", {})
+    if isinstance(net_cfg, dict):
+        value = net_cfg.get("proxy_cache_ttl_minutes")
+        if value is not None:
+            try:
+                return max(0.0, float(value) * 60)
+            except (TypeError, ValueError):
+                return float(PROXY_CACHE_TTL)
+        value = net_cfg.get("proxy_cache_ttl_seconds")
+        if value is not None:
+            try:
+                return max(0.0, float(value))
+            except (TypeError, ValueError):
+                return float(PROXY_CACHE_TTL)
+    value = _cfg_get(cfg, "proxy_cache_ttl_minutes")
+    if value is not None:
+        try:
+            return max(0.0, float(value) * 60)
+        except (TypeError, ValueError):
+            return float(PROXY_CACHE_TTL)
+    value = _cfg_get(cfg, "proxy_cache_ttl_seconds")
+    if value is None:
+        return float(PROXY_CACHE_TTL)
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return float(PROXY_CACHE_TTL)
+
+
+def _load_proxy_cache() -> dict[str, dict]:
+    path = proxy_cache_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    hosts = data.get("hosts") if isinstance(data, dict) else None
+    if not isinstance(hosts, dict):
+        return {}
+    return {str(k): v for k, v in hosts.items() if isinstance(v, dict)}
+
+
+def _save_proxy_cache(hosts: dict[str, dict]) -> None:
+    path = proxy_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps({"version": 1, "hosts": hosts},
+                                  ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass                              # cache is an optimization; never break a fetch
+
+
+def proxy_cache_get(cfg, host: str) -> str | None:
+    """Cached proxy for `host` ('' = direct), or None when absent/expired."""
+    host = (host or "").lower()
+    if not host:
+        return None
+    with _PROBE_CACHE_LOCK:
+        hosts = _load_proxy_cache()
+        entry = hosts.get(host)
+        if not isinstance(entry, dict):
+            return None
+        try:
+            ts = float(entry.get("ts") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if time.time() - ts > _proxy_cache_ttl(cfg):
+            hosts.pop(host, None)
+            _save_proxy_cache(hosts)
+            return None
+        return str(entry.get("proxy") or "")
+
+
+def proxy_cache_set(cfg, host: str, proxy: str) -> None:
+    """Remember a successful probe for `host`."""
+    host = (host or "").lower()
+    if not host:
+        return
+    with _PROBE_CACHE_LOCK:
+        hosts = _load_proxy_cache()
+        hosts[host] = {"proxy": str(proxy or ""), "ts": time.time()}
+        _save_proxy_cache(hosts)
+
+
+def invalidate_proxy_cache(host: str = "", expected_proxy: str | None = None) -> None:
+    """Drop a host's cached probe (all hosts when empty).
+
+    `expected_proxy` avoids deleting a fresh answer written by another thread after
+    a stale request failed.
+    """
+    with _PROBE_CACHE_LOCK:
+        hosts = _load_proxy_cache()
+        if host:
+            host = host.lower()
+            entry = hosts.get(host)
+            if entry is None:
+                _PROBE_CACHE.pop(f"proxy:{host}", None)
+                return
+            if expected_proxy is not None and str(entry.get("proxy") or "") != expected_proxy:
+                return
+            hosts.pop(host, None)
+            _PROBE_CACHE.pop(f"proxy:{host}", None)
+        else:
+            hosts.clear()
+            for key in [k for k in _PROBE_CACHE if k.startswith("proxy:")]:
+                _PROBE_CACHE.pop(key, None)
+        _PROBE_CACHE["proxy"] = "__unset__"
+        _save_proxy_cache(hosts)
+
+
+def _invalidate_session_proxy(s: Any, url: str = "") -> None:
+    host = _host(url) if url else ""
+    if not host:
+        host = getattr(s, "_animasl_cache_host", "")
+    if not host:
+        return
+    proxy = getattr(s, "_animasl_cache_proxy", None)
+    invalidate_proxy_cache(str(host), str(proxy) if proxy is not None else None)
 
 
 def _candidates(cfg) -> list[str]:
@@ -64,12 +212,19 @@ def probe(cfg, probe_url: str, params: dict | None = None, timeout: int = 15) ->
     if _needs_proxy(cfg, host):
         cands = [c for c in cands if c] + [""]      # proxies first, direct as last resort
     cache_key = f"proxy:{host}"
-    if cache_key in _PROBE_CACHE:
-        return _PROBE_CACHE[cache_key]
+    cached = proxy_cache_get(cfg, host)
+    if cached is not None:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[cache_key] = cached
+            _PROBE_CACHE["proxy"] = cached
+        return cached
     winner = ""
     for cand in cands:
         proxies = {"http": cand, "https": cand} if cand else None
         s = requests.Session()
+        adapter = HTTPAdapter(pool_connections=POOL_SIZE, pool_maxsize=POOL_SIZE)
+        s.mount("http://", adapter)
+        s.mount("https://", adapter)
         s.trust_env = False
         try:
             r = s.get(probe_url, params=params or {}, headers={"User-Agent": UA},
@@ -79,8 +234,10 @@ def probe(cfg, probe_url: str, params: dict | None = None, timeout: int = 15) ->
                 break
         except Exception:
             continue
-    _PROBE_CACHE[cache_key] = winner
-    _PROBE_CACHE["proxy"] = winner
+    proxy_cache_set(cfg, host, winner)
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[cache_key] = winner
+        _PROBE_CACHE["proxy"] = winner
     return winner
 
 
@@ -88,6 +245,9 @@ def session(cfg, probe_url: str = "https://yande.re/post.json",
             probe_params: dict | None = None, referer: str = "") -> requests.Session:
     proxy = probe(cfg, probe_url, probe_params)
     s = requests.Session()
+    adapter = HTTPAdapter(pool_connections=POOL_SIZE, pool_maxsize=POOL_SIZE)
+    s.mount("http://", adapter)
+    s.mount("https://", adapter)
     s.trust_env = False
     if proxy:
         s.proxies.update({"http": proxy, "https": proxy})
@@ -97,7 +257,112 @@ def session(cfg, probe_url: str = "https://yande.re/post.json",
     s.headers.update(headers)
     s._animasl_proxy = proxy or ""          # curl 兜底要用同一个出口
     s._animasl_curl_ua = str(cfg.get("curl_user_agent") or "")
+    s._animasl_cache_host = _host(probe_url)
+    s._animasl_cache_proxy = proxy or ""
+    s._animasl_cfg = cfg                    # rate limiter / retry invalidation
     return s
+
+
+class TokenBucket:
+    """Small thread-safe token bucket (per host, refill by wall-clock time)."""
+
+    def __init__(self, rate: float, capacity: float | None = None) -> None:
+        self.rate = max(0.001, float(rate))
+        self.capacity = max(1.0, float(capacity if capacity is not None else rate))
+        self._tokens = self.capacity
+        self._updated = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self, tokens: float = 1.0, timeout: float | None = None) -> bool:
+        """Block until `tokens` are available; returns False only on timeout."""
+        tokens = max(0.0, float(tokens))
+        started = time.monotonic()
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._tokens = min(self.capacity,
+                                   self._tokens + (now - self._updated) * self.rate)
+                self._updated = now
+                if self._tokens >= tokens:
+                    self._tokens -= tokens
+                    return True
+                wait = (tokens - self._tokens) / self.rate
+            if timeout is not None and time.monotonic() - started + wait > timeout:
+                return False
+            time.sleep(min(wait, 0.25))
+
+
+_RATE_LIMITERS: dict[str, TokenBucket] = {}
+_RATE_LIMITERS_LOCK = threading.Lock()
+DEFAULT_RATE_PER_SEC = 3.0
+HOST_RATE_PER_SEC = {
+    "yande.re": 3.0,
+    "danbooru.donmai.us": 2.0,
+    "pawchive.pw": 2.0,
+    "file.pawchive.pw": 2.0,
+}
+
+
+def _limiter_host(value: str) -> str:
+    text = str(value or "").strip().lower()
+    if "://" in text:
+        return _host(text)
+    return text.split("/", 1)[0].split(":", 1)[0]
+
+
+def _limiter_rate(cfg, host: str) -> float:
+    net_cfg = _cfg_get(cfg, "net", {})
+    rate_cfg = net_cfg.get("rate_limit_per_sec") if isinstance(net_cfg, dict) else None
+    if isinstance(rate_cfg, dict):
+        for key, value in rate_cfg.items():
+            if host == str(key).lower():
+                try:
+                    return max(0.001, float(value))
+                except (TypeError, ValueError):
+                    break
+        if "default" in rate_cfg:
+            try:
+                return max(0.001, float(rate_cfg["default"]))
+            except (TypeError, ValueError):
+                pass
+    elif rate_cfg is not None:
+        try:
+            return max(0.001, float(rate_cfg))
+        except (TypeError, ValueError):
+            pass
+    for key, value in HOST_RATE_PER_SEC.items():
+        if host == key or host.endswith("." + key):
+            return value
+    return DEFAULT_RATE_PER_SEC
+
+
+def limiter_for(cfg, url_or_host: str = "") -> TokenBucket:
+    """Return the thread-safe limiter for this host."""
+    host = _limiter_host(url_or_host) or "default"
+    rate = _limiter_rate(cfg, host)
+    key = f"{host}|{rate:.3f}"
+    with _RATE_LIMITERS_LOCK:
+        bucket = _RATE_LIMITERS.get(key)
+        if bucket is None:
+            bucket = TokenBucket(rate)
+            _RATE_LIMITERS[key] = bucket
+        return bucket
+
+
+rate_limiter = limiter_for
+
+
+def acquire(cfg, url_or_host: str, tokens: float = 1.0,
+            timeout: float | None = None) -> bool:
+    """Block on the host bucket.  No cfg = no-op (useful for tiny fake sessions)."""
+    if cfg is None:
+        return True
+    return limiter_for(cfg, url_or_host).acquire(tokens, timeout)
+
+
+def acquire_session(s: Any, url: str, tokens: float = 1.0) -> bool:
+    """Rate-limit one request made through a session created by `session()`."""
+    return acquire(getattr(s, "_animasl_cfg", None), url, tokens=tokens)
 
 
 def proxy_label() -> str:
@@ -200,6 +465,7 @@ def _curl_args(s: Any, timeout: int, url: str = "") -> list[str]:
 
 def curl_get_json(s: Any, url: str, params: dict | None = None, timeout: int = 60) -> Any:
     full = url + ("?" + urlencode(params) if params else "")
+    acquire_session(s, full)
     args = _curl_args(s, timeout, full) + ["-H", "Accept: application/json", full]
     r = subprocess.run(args, capture_output=True, timeout=timeout + 60)
     if r.returncode != 0:
@@ -210,6 +476,7 @@ def curl_get_json(s: Any, url: str, params: dict | None = None, timeout: int = 6
 def curl_download(s: Any, url: str, dest: Path, timeout: int = 300) -> tuple[bool, int]:
     """curl 下载到 dest（失败即删掉半成品）。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
+    acquire_session(s, url)
     args = _curl_args(s, timeout, url) + ["-o", str(dest), "-w", "%{http_code}", url]
     try:
         r = subprocess.run(args, capture_output=True, timeout=timeout + 60)
@@ -229,6 +496,7 @@ def get_json(s: requests.Session, url: str, params: dict | None = None,
     last: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
+            acquire_session(s, url)
             r = s.get(url, params=params, timeout=timeout)
             if r.status_code == 429:
                 wait = int(r.headers.get("Retry-After", "5") or 5)
@@ -242,6 +510,7 @@ def get_json(s: requests.Session, url: str, params: dict | None = None,
             last = exc
             if attempt < retries:
                 time.sleep(sleep * attempt)
+    _invalidate_session_proxy(s, url)
     raise RuntimeError(f"GET {url} failed after {retries} attempts: {last}")
 
 
@@ -322,6 +591,7 @@ def download(s: requests.Session, url: str, dest: Path, retries: int = 4,
     tmp = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(1, retries + 1):
         try:
+            acquire_session(s, url)
             # pixiv 原图直链必须带 Referer，否则 403（danbooru 新帖 file_url 为 null 时
             # 只能回源到 source，这就是那条路的唯一通关条件）。
             hdrs = {"Referer": referer} if referer else None
@@ -348,6 +618,7 @@ def download(s: requests.Session, url: str, dest: Path, retries: int = 4,
             else:
                 if tmp.exists():
                     tmp.unlink(missing_ok=True)
+                _invalidate_session_proxy(s, url)
                 return False, 0
     return False, 0
 

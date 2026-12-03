@@ -18,6 +18,7 @@ import contextlib
 import csv
 import hashlib
 import io
+import os
 import shutil
 import sys
 import tempfile
@@ -209,6 +210,27 @@ ret, out = run(curate.cmd_thumbs, ds, names="0001", prune=True)
 check(ret["pruned"] == 1 and "9999" not in thumb_stems(), "prune 清掉没有对应图的陈旧缩略图")
 check("0002" in thumb_stems(), "prune 按全量核对：names 过滤不会误删别的图的缩略图")
 
+# 缩略图：质量试探只在内存里做，每张成品只落盘一次（临时文件 + os.replace）
+orig_write_bytes = Path.write_bytes
+writes: list[Path] = []
+
+
+def counting_write_bytes(self, data):
+    writes.append(self)
+    return orig_write_bytes(self, data)
+
+
+Path.write_bytes = counting_write_bytes
+try:
+    ret, out = run(curate.cmd_thumbs, ds, force=True)
+finally:
+    Path.write_bytes = orig_write_bytes
+check(ret["count"] == 5 and len(writes) == 5,
+      f"thumbs 每张只写一次（5 张图 / 实际 {len(writes)} 次 write_bytes）")
+check(all(p.suffix == ".tmp" for p in writes)
+      and not list(ds.thumbs_dir.glob("*.tmp")),
+      "thumbs 先写同目录临时文件再原子替换（没有残留 .tmp）")
+
 # ===== exclude：@清单文件 ==================================================
 print("\n-- exclude：names=@清单文件 --")
 kill = home / "kill-list.txt"
@@ -225,6 +247,128 @@ check(entries.get("0001.png", {}).get("bucket") == "clean",
 missing_msg = expect_exit(curate.cmd_exclude, ds, names="@" + str(home / "nope-list.txt"))
 check("清单文件不存在" in missing_msg and "nope-list.txt" in missing_msg,
       "清单文件不存在时明确报错（列出试过的路径）")
+
+# ===== imgcache：命中 / 失效 / 数据集隔离 / sqlite 缺失降级 =================
+print("\n-- imgcache：SQLite 特征缓存 --")
+from animasl import imgcache                              # noqa: E402
+
+cache_ds = cfg.dataset("cachetest")
+cache_ds.ensure_dirs()
+cached_png = cache_ds.images_dir / "pic.png"
+png(cached_png, (11, 22, 33))
+before_key = cached_png.stat()
+with imgcache.ImageCache(cache_ds) as cache:
+    check(cache.enabled and cache.db_path == cache_ds.pipe_dir / "image_cache.sqlite",
+          "缓存落在 <dataset>/_pipeline/image_cache.sqlite、WAL 可用")
+    mode = cache._conn.execute("PRAGMA journal_mode").fetchone()[0]
+    cols = [row[1] for row in cache._conn.execute("PRAGMA table_info(image_features)")]
+    check(str(mode).lower() == "wal", f"journal_mode = WAL（{mode}）")
+    check(cols == ["rel_path", "size", "mtime_ns", "md5", "width", "height",
+                   "phash", "small_64x64_bytes"],
+          f"特征表就是要求的五元组（{cols}）")
+    check(cache.get(cached_png) is None, "未写过的文件是 miss")
+    high_phash = (1 << 63) + 12345
+    small = bytes(range(256)) * 16
+    check(cache.set(cached_png, md5="deadbeef", width=64, height=48,
+                    phash=high_phash, small_64x64_bytes=small), "set 写入成功")
+    rec = cache.get(cached_png)
+    check(rec and rec["md5"] == "deadbeef" and rec["width"] == 64
+          and rec["height"] == 48 and rec["phash"] == high_phash
+          and rec["small_64x64_bytes"] == small,
+          "命中后五元组完整（含超过 2^63 的 pHash 有符号往返）")
+
+    # mtime 变化 -> 键变化 -> miss
+    os.utime(cached_png, ns=(before_key.st_atime_ns, before_key.st_mtime_ns + 1_000_000))
+    check(cache.get(cached_png) is None, "mtime 变化后自动失效")
+    cache.set(cached_png, md5="cafebabe")
+    check(cache.get(cached_png)["md5"] == "cafebabe", "改 mtime 后重新写入可命中")
+
+    # size 变化 -> 键变化 -> miss
+    cached_png.write_bytes(cached_png.read_bytes() + b"x")
+    check(cache.get(cached_png) is None, "size 变化后自动失效")
+
+other_ds = cfg.dataset("cacheother")
+other_ds.ensure_dirs()
+other_png = other_ds.images_dir / "pic.png"
+png(other_png, (99, 88, 77))
+with imgcache.ImageCache(other_ds) as other_cache:
+    check(other_cache.get(other_png) is None,
+          "不同数据集即使相对路径相同也互不命中")
+with imgcache.ImageCache(cache_ds) as cache_a, imgcache.ImageCache(other_ds) as cache_b:
+    check(cache_a.db_path != cache_b.db_path,
+          "每个数据集有独立的 image_cache.sqlite")
+
+saved_sqlite = imgcache.sqlite3
+imgcache.sqlite3 = None
+try:
+    fallback = imgcache.ImageCache(cache_ds)
+    check(fallback.enabled is False and fallback.get(cached_png) is None,
+          "sqlite 不可用时优雅降级为 miss")
+    check(fallback.set(cached_png, md5="ignored") is False, "降级时 set 是 no-op")
+    fallback.close()
+finally:
+    imgcache.sqlite3 = saved_sqlite
+
+# ===== dedup：NumPy 向量化候选与缓存跨次复用 ==============================
+print("\n-- dedup：向量化 pHash + 缓存复用 --")
+import random                                             # noqa: E402
+import numpy as np                                        # noqa: E402
+
+rng = random.Random(20261203)
+probe = np.array([0, 1, (1 << 64) - 1]
+                 + [rng.getrandbits(64) for _ in range(24)], dtype=np.uint64)
+check([int(x) for x in curate._popcount64(probe)]
+      == [bin(int(v)).count("1") for v in probe],
+      "16-bit lookup popcount 对 uint64 全范围正确")
+bases = [rng.getrandbits(64) for _ in range(8)]
+hashes = []
+for i in range(48):
+    value = bases[i // 6]                    # 每组 6 张：近邻 pHash
+    for _ in range(i % 6):
+        value ^= 1 << rng.randrange(64)
+    hashes.append(value)
+aspects = [rng.uniform(0.4, 2.2) for _ in range(48)]
+got = curate._phash_candidates(hashes, aspects, 10, 0.02)
+want = []
+for i in range(len(hashes)):
+    for j in range(i + 1, len(hashes)):
+        if abs(aspects[i] - aspects[j]) > 0.02 * max(aspects[i], aspects[j]):
+            continue
+        dist = curate._hamming(hashes[i], hashes[j])
+        if dist <= 10:
+            want.append((i, j, dist))
+check(got == want, f"向量化候选与旧双层循环逐对一致（{len(got)} 对）")
+check(len(got) > 0, "向量化候选用例确实有命中（不是空集空转）")
+check(curate._phash_candidates(hashes, aspects, 10, 0.02, block=7) == want,
+      "分块大小不影响候选结果")
+check(got == sorted(got), "候选顺序确定（i 外层、j 内层）")
+
+dedup_ds = cfg.dataset("dedupcache")
+dedup_ds.ensure_dirs()
+png(dedup_ds.raw_dir / "x1.png", (10, 20, 30))
+shutil.copyfile(dedup_ds.raw_dir / "x1.png", dedup_ds.raw_dir / "x2.png")
+png(dedup_ds.raw_dir / "y.png", (210, 20, 30))
+ret, out = run(curate.cmd_dedup, dedup_ds)
+check(ret["exact_groups"] == 1 and ret["dropped"] == 1,
+      f"dedup 基本结论不变（exact=1, dropped=1；实际 {ret}）")
+
+orig_stream = curate._stream_md5
+orig_fp = curate._fingerprint_full
+
+
+def should_not_call(*_args, **_kwargs):
+    raise AssertionError("第二次 dedup 不应重新读文件/解码")
+
+
+curate._stream_md5 = should_not_call
+curate._fingerprint_full = should_not_call
+try:
+    ret2, _out2 = run(curate.cmd_dedup, dedup_ds)
+finally:
+    curate._stream_md5 = orig_stream
+    curate._fingerprint_full = orig_fp
+check(ret2["exact_groups"] == 1 and ret2["dropped"] == 1,
+      "第二次 dedup 全部命中缓存（没有重新 md5 / 指纹）")
 
 # ===== 收尾 ================================================================
 print("\n" + ("[curate-fixes-offline] " + str(passed) + " 项通过，ALL OK" if not errors

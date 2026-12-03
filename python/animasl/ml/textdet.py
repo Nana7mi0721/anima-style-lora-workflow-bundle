@@ -60,7 +60,7 @@ from pathlib import Path
 warnings.filterwarnings("ignore")
 
 import numpy as np
-from PIL import Image, ImageFile
+from PIL import Image, ImageDraw, ImageFile
 
 # A 30-50 MB / 6000 px PNG is a normal dataset page; PIL's decompression-bomb
 # guard and its strict truncation check both get in the way of that.
@@ -91,6 +91,12 @@ CACHE_DIR = Path(__file__).resolve().parents[2] / "models"
 def _log(msg: str) -> None:
     """Progress/diagnostics -> stderr, so stdout stays pure JSON."""
     print(msg, file=sys.stderr, flush=True)
+
+
+def _progress(done: int, total: int, msg: str) -> None:
+    """Machine-readable progress line consumed by lib/run.js."""
+    print("@@PROGRESS " + json.dumps({"done": done, "total": total, "msg": msg}, ensure_ascii=False),
+          file=sys.stderr, flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -363,35 +369,60 @@ def _nms(records: list, iou_thr: float = 0.6) -> list:
     return [records[i] for i in sorted(keep)]
 
 
-def _infer_crop(model, crop, gate: float):
+FP_STD = 6.0
+FP_EDGE = 0.03
+FP_FILL = 0.6
+
+
+def _edge_density(gray: np.ndarray, sel: np.ndarray) -> float:
+    """Fraction of mask pixels that carry a real edge (text strokes have many)."""
+    if not sel.any():
+        return 0.0
+    try:
+        import cv2
+
+        edges = cv2.Canny(gray, 50, 150)
+        return float((edges[sel] > 0).mean())
+    except Exception:
+        gy, gx = np.gradient(gray.astype(np.float32))
+        mag = np.hypot(gx, gy)
+        return float((mag[sel] > 24.0).mean())
+
+
+def _false_positive_reason(region: np.ndarray, mask: np.ndarray,
+                           std_thr: float = FP_STD, edge_thr: float = FP_EDGE) -> str | None:
+    """Classify flat censor bars and low-edge skin/limb regions.
+
+    The detector's mask is the suspicious area itself. A real glyph mask is thin
+    and high-edge; a censor bar is a filled monochrome rectangle; bare skin is
+    filled but almost edge-free.
+    """
+    if not mask.any():
+        return None
+    ys, xs = np.nonzero(mask)
+    bbox_area = max(1, (int(ys.max()) - int(ys.min()) + 1) * (int(xs.max()) - int(xs.min()) + 1))
+    fill = float(mask.sum()) / float(bbox_area)
+    gray = np.asarray(Image.fromarray(region).convert("L")) if region.ndim == 3 else region
+    vals = gray[mask]
+    if vals.size == 0:
+        return None
+    std = float(vals.std())
+    white = float((vals >= 245).mean())
+    black = float((vals <= 10).mean())
+    if std < std_thr and max(white, black) > 0.85 and fill > FP_FILL:
+        return "suspected-censor-bar"
+    if _edge_density(gray, mask) < edge_thr:
+        return "low-edge-density"
+    return None
+
+
+def _infer_crop(model, crop, gate: float, amp_dtype=None):
     """One forward pass. Returns (xyxy, confidence, labels, masks-or-None)."""
     import torch
 
     with torch.no_grad():
-        dets = model.predict(crop, threshold=gate, include_source_image=False)
-    xyxy = np.asarray(getattr(dets, "xyxy", np.zeros((0, 4))), dtype=np.float64).reshape(-1, 4)
-    conf = np.asarray(getattr(dets, "confidence", np.zeros((0,))), dtype=np.float64).reshape(-1)
-    names = None
-    for src in (getattr(dets, "data", None), getattr(dets, "metadata", None)):
-        if isinstance(src, dict) and "class_name" in src:
-            try:
-                names = [str(x) for x in src["class_name"]]
-                break
-            except Exception:
-                names = None
-    labels = []
-    for i in range(len(xyxy)):
-        if names is not None and i < len(names):
-            labels.append(names[i])
-        else:
-            cid = np.asarray(getattr(dets, "class_id", np.zeros((0,))), dtype=np.int64).reshape(-1)
-            c = int(cid[i]) if i < len(cid) else 0
-            labels.append(CLASSES[c] if 0 <= c < len(CLASSES) else f"class_{c}")
-    masks = getattr(dets, "mask", None)
-    masks = None if masks is None else np.asarray(masks)
-    if masks is not None and masks.ndim == 4:  # (N, 1, H, W)
-        masks = masks[:, 0]
-    return xyxy, conf, labels, masks
+        dets = _predict_one(model, crop, gate, amp_dtype)
+    return _parse_dets(dets)
 
 
 # --------------------------------------------------------------------------- #
@@ -404,8 +435,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="textdet.py",
         description="Detect manga text/bubbles and write a full-resolution inpaint mask.",
     )
-    p.add_argument("--image", required=True, help="input image (PNG/JPEG, any size)")
-    p.add_argument("--out-dir", required=True, help="directory for <stem>.mask.png")
+    p.add_argument("--image", default=None, help="input image (PNG/JPEG, any size); omit with --batch-manifest")
+    p.add_argument("--out-dir", default=None, help="directory for <stem>.mask.png (batch items may override)")
     p.add_argument(
         "--thresholds",
         default=",".join(f"{k}={v}" for k, v in DEFAULT_THRESHOLDS.items()),
@@ -433,18 +464,278 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json-only", action="store_true", help="suppress progress output on stderr")
     p.add_argument("--save-overlay", action="store_true", help="also write <stem>.overlay.png")
     p.add_argument("--optimize", action="store_true", help="call model.optimize_for_inference() first")
+    p.add_argument("--no-optimize", action="store_true",
+                   help="skip optimize_for_inference() even in batch/CUDA mode")
+    p.add_argument("--no-amp", action="store_true", help="disable CUDA autocast (default: bf16/fp16 auto)")
+    p.add_argument("--no-fp-filter", action="store_true",
+                   help="disable the flat censor-bar / low-edge false-positive filter")
+    p.add_argument("--fp-std", type=float, default=FP_STD, help="flat-region grayscale std threshold")
+    p.add_argument("--fp-edge", type=float, default=FP_EDGE, help="minimum edge-density for real text")
+    p.add_argument("--batch-size", type=int, default=1,
+                   help="tile inference batch size; >1 probes list prediction and falls back to sequential")
+    p.add_argument("--batch-manifest", default=None,
+                   help="JSON list of {id,image,out_dir?}; loads the model once and emits one JSON line per image")
     return p
 
 
+def _autocast_dtype(torch, device: str):
+    """Pick bf16 when the GPU supports it, otherwise fp16; None disables autocast."""
+    if device != "cuda" or not torch.cuda.is_available():
+        return None
+    try:
+        if torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+    except Exception:
+        pass
+    return torch.float16
+
+
+def _predict_one(model, crop, gate, amp_dtype):
+    """Single-image predict with a guarded CUDA autocast retry."""
+    import torch
+
+    def _call():
+        return model.predict(crop, threshold=gate, include_source_image=False)
+
+    if amp_dtype is None:
+        return _call()
+    try:
+        with torch.autocast("cuda", dtype=amp_dtype):
+            return _call()
+    except (RuntimeError, TypeError) as exc:
+        _log(f"[warn] autocast {amp_dtype} failed ({exc.__class__.__name__}); retrying fp32")
+        return _call()
+
+
+def _parse_dets(dets):
+    """Normalise one rfdetr Detections object into xyxy/conf/labels/masks."""
+    xyxy = np.asarray(getattr(dets, "xyxy", np.zeros((0, 4))), dtype=np.float64).reshape(-1, 4)
+    conf = np.asarray(getattr(dets, "confidence", np.zeros((0,))), dtype=np.float64).reshape(-1)
+    names = None
+    for src in (getattr(dets, "data", None), getattr(dets, "metadata", None)):
+        if isinstance(src, dict) and "class_name" in src:
+            try:
+                names = [str(x) for x in src["class_name"]]
+                break
+            except Exception:
+                names = None
+    labels = []
+    cid = np.asarray(getattr(dets, "class_id", np.zeros((0,))), dtype=np.int64).reshape(-1)
+    for i in range(len(xyxy)):
+        if names is not None and i < len(names):
+            labels.append(names[i])
+        else:
+            c = int(cid[i]) if i < len(cid) else 0
+            labels.append(CLASSES[c] if 0 <= c < len(CLASSES) else f"class_{c}")
+    masks = getattr(dets, "mask", None)
+    masks = None if masks is None else np.asarray(masks)
+    if masks is not None and masks.ndim == 4:  # (N, 1, H, W)
+        masks = masks[:, 0]
+    return xyxy, conf, labels, masks
+
+
+def _predict_many(model, crops, gate, amp_dtype, batch_size: int):
+    """Best-effort batched tile prediction.
+
+    rfdetr versions differ in whether ``predict()`` accepts a list.  This probes
+    once per call and falls back to sequential single-image inference, so the
+    caller gets the model-load win even on versions without list support.
+    """
+    if batch_size <= 1 or len(crops) <= 1:
+        return [_parse_dets(_predict_one(model, crop, gate, amp_dtype)) for crop in crops]
+    try:
+        import torch
+
+        chunks = []
+        if amp_dtype is None:
+            chunks = model.predict(list(crops), threshold=gate, include_source_image=False)
+        else:
+            with torch.autocast("cuda", dtype=amp_dtype):
+                chunks = model.predict(list(crops), threshold=gate, include_source_image=False)
+        if isinstance(chunks, list) and len(chunks) == len(crops):
+            return [_parse_dets(chunk) for chunk in chunks]
+        _log("[warn] predict(list) returned a non-list; falling back to sequential tiles")
+    except (RuntimeError, TypeError, ValueError) as exc:
+        _log(f"[warn] batched tile predict unsupported ({exc.__class__.__name__}); "
+             "falling back to sequential tiles")
+    return [_parse_dets(_predict_one(model, crop, gate, amp_dtype)) for crop in crops]
+
+
+def _process_image(args, model, img_path: Path, device: str, thresholds: dict,
+                   want_classes: list, gate: float, amp_dtype, out_dir: Path | None) -> dict:
+    """Detect one image with an already-loaded model and write its mask."""
+    t_start = time.time()
+    img = load_image_rgb(img_path)
+    full_w, full_h = img.size
+    if full_w == 0 or full_h == 0:
+        raise ValueError(f"image has zero extent: {img_path}")
+    _log(f"[img] {img_path.name} {full_w}x{full_h} mode={img.mode}")
+
+    tile = max(256, int(args.tile))
+    mode = args.mode
+    if mode == "auto":
+        # Tiling only pays off once a single pass would have to discard real
+        # resolution. At <=1.25x the tile size a plain downscale measures
+        # better: the model squares every input, so a non-square crop gets
+        # aspect-distorted (975x1200: 4 detections downscaled vs 1 tiled).
+        mode = "tile" if max(full_w, full_h) > tile * 1.25 else "single"
+
+    union = np.zeros((full_h, full_w), dtype=bool)
+    records: list = []
+    raw_total = 0
+    filtered_total = 0
+    full_img = np.asarray(img.convert("RGB"))
+    fp_enabled = not args.no_fp_filter
+
+    def _absorb(xyxy, conf, labels, masks, ox, oy, cw, ch, inv):
+        """Filter one forward pass, record global boxes, composite its masks."""
+        nonlocal raw_total, filtered_total
+        raw_total += len(xyxy)
+        for i in range(len(xyxy)):
+            lab = labels[i]
+            if lab not in want_classes or conf[i] < thresholds.get(lab, 0.5):
+                continue
+            x1 = float(np.clip(xyxy[i][0] * inv + ox, 0, full_w))
+            y1 = float(np.clip(xyxy[i][1] * inv + oy, 0, full_h))
+            x2 = float(np.clip(xyxy[i][2] * inv + ox, 0, full_w))
+            y2 = float(np.clip(xyxy[i][3] * inv + oy, 0, full_h))
+            record = {
+                "label": lab,
+                "score": round(float(conf[i]), 4),
+                "box": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                "area_ratio": round(max(0.0, x2 - x1) * max(0.0, y2 - y1) / float(full_w * full_h), 6),
+            }
+            local_mask = None
+            if masks is not None and i < masks.shape[0]:
+                mm = masks[i]
+                mm = (mm.astype(np.uint8) * 255) if mm.dtype == bool else mm.astype(np.uint8)
+                local_mask = _resize_bool(mm, cw, ch)
+            else:
+                # Detection-only checkpoint: fall back to the filled box.
+                a, b = int(np.floor(x1)), int(np.floor(y1))
+                c, d = int(np.ceil(x2)), int(np.ceil(y2))
+                if c > a and d > b:
+                    local_mask = np.zeros((ch, cw), dtype=bool)
+                    lx1 = max(0, int(np.floor(xyxy[i][0] * inv)))
+                    ly1 = max(0, int(np.floor(xyxy[i][1] * inv)))
+                    lx2 = min(cw, int(np.ceil(xyxy[i][2] * inv)))
+                    ly2 = min(ch, int(np.ceil(xyxy[i][3] * inv)))
+                    if lx2 > lx1 and ly2 > ly1:
+                        local_mask[ly1:ly2, lx1:lx2] = True
+            if (
+                local_mask is not None
+                and fp_enabled
+                and lab in ("text", "onomatopoeia")
+            ):
+                reason = _false_positive_reason(
+                    full_img[oy:oy + ch, ox:ox + cw], local_mask,
+                    std_thr=float(args.fp_std), edge_thr=float(args.fp_edge),
+                )
+                if reason:
+                    record["filtered"] = reason
+                    filtered_total += 1
+                    records.append(record)
+                    continue
+            records.append(record)
+            if local_mask is not None:
+                union[oy:oy + ch, ox:ox + cw] |= local_mask
+
+    t0 = time.time()
+    if mode == "single":
+        scale = 1.0
+        if max(full_w, full_h) > args.infer_size:
+            scale = args.infer_size / float(max(full_w, full_h))
+            small = img.resize((max(1, round(full_w * scale)), max(1, round(full_h * scale))), Image.LANCZOS)
+        else:
+            small = img
+        xyxy, conf, labels, masks = _infer_crop(model, small, gate, amp_dtype)
+        _absorb(xyxy, conf, labels, masks, 0, 0, full_w, full_h, (1.0 / scale) if scale != 1.0 else 1.0)
+    else:
+        xs = _tile_origins(full_w, tile, int(args.overlap))
+        ys = _tile_origins(full_h, tile, int(args.overlap))
+        pending: list = []
+
+        def _flush():
+            if not pending:
+                return
+            crops = [item[0] for item in pending]
+            parsed = _predict_many(model, crops, gate, amp_dtype, int(args.batch_size))
+            for (_crop, ox, oy, cw, ch), (xyxy, conf, labels, masks) in zip(pending, parsed):
+                _absorb(xyxy, conf, labels, masks, ox, oy, cw, ch, 1.0)
+            pending.clear()
+
+        for oy in ys:
+            for ox in xs:
+                cw, ch = min(tile, full_w - ox), min(tile, full_h - oy)
+                if cw < 32 or ch < 32:
+                    continue
+                crop = img.crop((ox, oy, ox + cw, oy + ch))
+                if pending and (cw, ch) != (pending[0][3], pending[0][4]):
+                    _flush()
+                pending.append((crop, ox, oy, cw, ch))
+                if len(pending) >= max(1, int(args.batch_size)):
+                    _flush()
+        _flush()
+
+    infer_s = time.time() - t0
+    n_raw = len(records)
+    records = _nms(records)
+    _log(f"[run] {raw_total} raw -> {n_raw} kept -> {len(records)} after NMS ({infer_s:.2f}s)")
+
+    mask_u8 = (union.astype(np.uint8)) * 255
+    mask_u8 = dilate_mask(mask_u8, int(args.dilate))
+    text_area_ratio = float((mask_u8 > 0).mean()) if mask_u8.size else 0.0
+    out_dir = Path(out_dir or args.out_dir or ".")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mask_path = out_dir / f"{img_path.stem}.mask.png"
+    Image.fromarray(mask_u8, mode="L").save(mask_path)
+
+    if args.save_overlay:
+        base = np.asarray(img.convert("RGB")).copy()
+        sel = mask_u8 > 0
+        base[sel] = (base[sel] * 0.6 + np.array([255, 0, 0]) * 0.4).astype(np.uint8)
+        overlay = Image.fromarray(base)
+        draw = ImageDraw.Draw(overlay)
+        width = max(2, full_w // 500)
+        for index, record in enumerate(records, 1):
+            color = (255, 200, 0) if record.get("filtered") else (255, 0, 0)
+            box = record["box"]
+            draw.rectangle(box, outline=color, width=width)
+            draw.text((box[0] + 4, box[1] + 4), f"{index}:{record['label']}", fill=color)
+        overlay.save(out_dir / f"{img_path.stem}.overlay.png")
+
+    return {
+        "image": str(img_path),
+        "width": full_w,
+        "height": full_h,
+        "classes_used": want_classes,
+        "detections": records,
+        "filtered_detections": filtered_total,
+        "text_area_ratio": round(text_area_ratio, 6),
+        "mask_path": str(mask_path),
+        "seconds": round(time.time() - t_start, 3),
+        "device": device,
+    }
+
+
+def _load_batch_manifest(path: str) -> list:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        data = data.get("items") or data.get("images") or []
+    if not isinstance(data, list):
+        raise ValueError("--batch-manifest must contain a JSON list (or {items:[...]})")
+    return data
+
+
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     global _log
     if args.json_only:
         _log = lambda *_a, **_k: None  # noqa: E731
 
     t_start = time.time()
-
     import torch
 
     thresholds = parse_thresholds(args.thresholds)
@@ -456,160 +747,74 @@ def main(argv=None) -> int:
     if device == "cuda" and not torch.cuda.is_available():
         _log("[warn] cuda requested but unavailable; falling back to cpu")
         device = "cpu"
+    if device == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.cuda.reset_peak_memory_stats()
+    amp_dtype = None if args.no_amp else _autocast_dtype(torch, device)
 
-    img_path = Path(args.image)
-    if not img_path.is_file():
-        raise FileNotFoundError(f"no such image: {img_path}")
-
-    # ---- image ---------------------------------------------------------- #
-    t0 = time.time()
-    img = load_image_rgb(img_path)
-    full_w, full_h = img.size
-    if full_w == 0 or full_h == 0:
-        raise ValueError(f"image has zero extent: {img_path}")
-    _log(f"[img] {img_path.name} {full_w}x{full_h} mode={img.mode} loaded in {time.time() - t0:.2f}s")
-
-    # ---- model ---------------------------------------------------------- #
     st_path = resolve_ckpt(args.ckpt)
     cache_dir = Path(args.cache_dir) if args.cache_dir else CACHE_DIR
     ckpt_pt = _ensure_torch_checkpoint(st_path, cache_dir)
     model = load_model(ckpt_pt, device)
 
-    if args.optimize:
+    do_optimize = args.optimize or (
+        args.batch_manifest is not None and device == "cuda" and not args.no_optimize
+    )
+    if do_optimize:
         try:
             model.optimize_for_inference()
             _log("[model] optimize_for_inference() done")
         except Exception as exc:  # non-fatal
             _log(f"[model] optimize_for_inference() failed, continuing: {exc}")
 
-    # predict() applies one threshold to every class, so run at the loosest
-    # threshold we care about and apply the per-class cut afterwards.
     gate = min(thresholds[c] for c in want_classes)
-    _log(f"[run] classes={want_classes} thresholds={ {c: thresholds[c] for c in want_classes} } gate={gate}")
+    _log(f"[run] classes={want_classes} gate={gate} amp={amp_dtype} device={device}")
 
-    tile = max(256, int(args.tile))
-    mode = args.mode
-    if mode == "auto":
-        # Tiling only pays off once a single pass would have to discard real
-        # resolution.  At <=1.25x the tile size a plain downscale actually
-        # measures *better*, because the model squares every input up and a
-        # non-square crop therefore gets aspect-distorted (975x1200 scored
-        # 4 detections as one downscaled pass vs 1 as two tiles).
-        mode = "tile" if max(full_w, full_h) > tile * 1.25 else "single"
-    _log(f"[run] mode={mode} tile={tile} overlap={args.overlap if mode == 'tile' else 0}")
+    if args.batch_manifest:
+        items = _load_batch_manifest(args.batch_manifest)
+        total = len(items)
+        _log(f"[batch] {total} images, model loaded once")
+        for index, item in enumerate(items, 1):
+            if isinstance(item, str):
+                item = {"image": item}
+            item_id = item.get("id", str(index))
+            image = item.get("image")
+            try:
+                if not image:
+                    raise ValueError("manifest item has no image")
+                result = _process_image(
+                    args, model, Path(image), device, thresholds, want_classes, gate, amp_dtype,
+                    out_dir=item.get("out_dir"),
+                )
+                result["id"] = item_id
+                print(json.dumps(result), flush=True)
+                _log(f"[batch] {index}/{total} {Path(image).name} ratio={result['text_area_ratio']:.4f}")
+            except Exception as exc:
+                print(json.dumps({"id": item_id, "image": str(image or ""),
+                                  "error": f"{type(exc).__name__}: {exc}"}), flush=True)
+                _log(f"[batch] {index}/{total} {image} FAILED: {type(exc).__name__}: {exc}")
+            _progress(index, total, "detect")
+        if device == "cuda":
+            try:
+                _log(f"[gpu] peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB alloc")
+            except Exception:
+                pass
+        _log(f"[done] batch total {time.time() - t_start:.2f}s")
+        return 0
 
-    if device == "cuda":
-        torch.cuda.reset_peak_memory_stats()
-
-    union = np.zeros((full_h, full_w), dtype=bool)
-    records: list = []
-    raw_total = 0
-
-    def _absorb(xyxy, conf, labels, masks, ox, oy, cw, ch, inv):
-        """Filter one forward pass, record global boxes, composite its masks."""
-        nonlocal raw_total
-        raw_total += len(xyxy)
-        for i in range(len(xyxy)):
-            lab = labels[i]
-            if lab not in want_classes or conf[i] < thresholds.get(lab, 0.5):
-                continue
-            x1 = float(np.clip(xyxy[i][0] * inv + ox, 0, full_w))
-            y1 = float(np.clip(xyxy[i][1] * inv + oy, 0, full_h))
-            x2 = float(np.clip(xyxy[i][2] * inv + ox, 0, full_w))
-            y2 = float(np.clip(xyxy[i][3] * inv + oy, 0, full_h))
-            records.append(
-                {
-                    "label": lab,
-                    "score": round(float(conf[i]), 4),
-                    "box": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
-                    "area_ratio": round(max(0.0, x2 - x1) * max(0.0, y2 - y1) / float(full_w * full_h), 6),
-                }
-            )
-            if masks is not None and i < masks.shape[0]:
-                mm = masks[i]
-                mm = (mm.astype(np.uint8) * 255) if mm.dtype == bool else mm.astype(np.uint8)
-                union[oy:oy + ch, ox:ox + cw] |= _resize_bool(mm, cw, ch)
-            else:
-                # Detection-only checkpoint: fall back to the filled box.
-                a, b = int(np.floor(x1)), int(np.floor(y1))
-                c, d = int(np.ceil(x2)), int(np.ceil(y2))
-                if c > a and d > b:
-                    union[b:d, a:c] = True
-
-    t0 = time.time()
-
-    if mode == "single":
-        scale = 1.0
-        if max(full_w, full_h) > args.infer_size:
-            scale = args.infer_size / float(max(full_w, full_h))
-            small = img.resize((max(1, round(full_w * scale)), max(1, round(full_h * scale))), Image.LANCZOS)
-        else:
-            small = img
-        _log(f"[img] single pass {full_w}x{full_h} -> {small.size[0]}x{small.size[1]}")
-        xyxy, conf, labels, masks = _infer_crop(model, small, gate)
-        _absorb(xyxy, conf, labels, masks, 0, 0, full_w, full_h, (1.0 / scale) if scale != 1.0 else 1.0)
-    else:
-        xs = _tile_origins(full_w, tile, int(args.overlap))
-        ys = _tile_origins(full_h, tile, int(args.overlap))
-        _log(f"[img] tiled pass {len(xs)}x{len(ys)} = {len(xs) * len(ys)} tiles of {tile}px")
-        for oy in ys:
-            for ox in xs:
-                cw, ch = min(tile, full_w - ox), min(tile, full_h - oy)
-                if cw < 32 or ch < 32:
-                    continue
-                crop = img.crop((ox, oy, ox + cw, oy + ch))
-                xyxy, conf, labels, masks = _infer_crop(model, crop, gate)
-                _absorb(xyxy, conf, labels, masks, ox, oy, cw, ch, 1.0)
-
-    infer_s = time.time() - t0
-    n_raw = len(records)
-    records = _nms(records)
-    _log(
-        f"[run] {raw_total} raw -> {n_raw} above threshold -> {len(records)} after cross-tile NMS "
-        f"({infer_s:.2f}s)"
-    )
-
-    # ---- mask ----------------------------------------------------------- #
-    t0 = time.time()
-    mask_u8 = (union.astype(np.uint8)) * 255
-    mask_u8 = dilate_mask(mask_u8, int(args.dilate))
-    text_area_ratio = float((mask_u8 > 0).mean()) if mask_u8.size else 0.0
-    _log(f"[mask] assembled+dilated in {time.time() - t0:.2f}s coverage={text_area_ratio:.4f}")
-
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    mask_path = out_dir / f"{img_path.stem}.mask.png"
-    Image.fromarray(mask_u8, mode="L").save(mask_path)
-
-    if args.save_overlay:
-        base = np.asarray(img.convert("RGB")).copy()
-        sel = mask_u8 > 0
-        base[sel] = (base[sel] * 0.6 + np.array([255, 0, 0]) * 0.4).astype(np.uint8)
-        Image.fromarray(base).save(out_dir / f"{img_path.stem}.overlay.png")
-
-    seconds = time.time() - t_start
-    result = {
-        "image": str(args.image),
-        "width": full_w,
-        "height": full_h,
-        "classes_used": want_classes,
-        "detections": records,
-        "text_area_ratio": round(text_area_ratio, 6),
-        "mask_path": str(mask_path),
-        "seconds": round(seconds, 3),
-        "device": device,
-    }
-
+    if not args.image or not args.out_dir:
+        parser.error("--image and --out-dir are required unless --batch-manifest is used")
+    img_path = Path(args.image)
+    if not img_path.is_file():
+        raise FileNotFoundError(f"no such image: {img_path}")
+    result = _process_image(args, model, img_path, device, thresholds, want_classes, gate, amp_dtype,
+                            out_dir=Path(args.out_dir))
     if device == "cuda":
         try:
-            _log(
-                f"[gpu] peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB alloc / "
-                f"{torch.cuda.max_memory_reserved() / 2**20:.0f} MiB reserved"
-            )
+            _log(f"[gpu] peak VRAM {torch.cuda.max_memory_allocated() / 2**20:.0f} MiB alloc")
         except Exception:
             pass
-    _log(f"[done] total {seconds:.2f}s")
-
+    _log(f"[done] total {time.time() - t_start:.2f}s")
     print(json.dumps(result))
     return 0
 

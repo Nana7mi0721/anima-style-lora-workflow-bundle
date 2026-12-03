@@ -560,7 +560,7 @@ def classify(tag: str, td, rules: dict) -> int:
         l1 = td.l1(lookup_key(tag))
         if l1 in _L1_SLOT:
             return _L1_SLOT[l1]
-        cat = (td.meta.get(lookup_key(tag)) or {}).get("category")
+        cat = (td.record(lookup_key(tag)) or {}).get("category")
         if cat == 4:
             return 1
         if cat == 3:
@@ -666,7 +666,7 @@ def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
                 dropped.append({"tag": tag, "why": "watermark-removed-by-inpaint"})
                 return
             if tag not in rules.get("category_keep", ()):
-                cat = (td.meta.get(lookup_key(tag)) or {}).get("category")
+                cat = (td.record(lookup_key(tag)) or {}).get("category")
                 if cat in rules.get("category_drop", ()):
                     dropped.append({"tag": tag, "why": _CAT_WHY.get(cat, f"category-{cat}")})
                     return
@@ -763,7 +763,7 @@ def filter_prose(nlp: str, rules: dict, td, dropped: list[dict] | None = None) -
         if key in gone or key in rules["drop_exact"] or is_negative(key, rules, td):
             continue
         if td is not None and key not in rules.get("category_keep", ()):
-            rec = td.meta.get(lookup_key(key)) or {}
+            rec = td.record(lookup_key(key)) or {}
             if rec.get("category") in rules.get("category_drop", ()):
                 continue
         keep.append(p)
@@ -1057,7 +1057,7 @@ def audit_caption(text: str, rules: dict, td=None, patched: bool = False) -> lis
             residue.append(f"{t}->" + "+".join(al) if isinstance(al, list) else f"{t}->{al}")
             continue
         if td is not None:
-            cat = (td.meta.get(lookup_key(t)) or {}).get("category")
+            cat = (td.record(lookup_key(t)) or {}).get("category")
             if cat in rules.get("category_drop", ()):
                 residue.append(f"{t}({_CAT_WHY.get(cat, f'category-{cat}')})")
                 continue
@@ -1175,7 +1175,7 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
             tags_c, _ = parse_caption(text_c)
             for t in list(tags_a) + list(tags_c):
                 t = normalize_tag(t)
-                if (td.meta.get(lookup_key(t)) or {}).get("category") == 4:
+                if (td.record(lookup_key(t)) or {}).get("category") == 4:
                     char_count[t] = char_count.get(t, 0) + 1
     drop_chars = {t: n for t, n in char_count.items() if n < char_min}
     if char_min:
@@ -1541,8 +1541,23 @@ def cmd_set_caption(ds, name: str = "", add: str = "", remove: str = "", set_tex
                          f"（图桶 " + "、".join(f"{l}/" for l, _ in ds.bucket_dirs()) + "）")
     rules = load_rules(ds)
     trigger = resolve_trigger(ds, trigger)
-    td = dicts.load(ds.cfg)
     st = state.load(ds)
+    # fix-caption 只需要碰到的标签；从 SQLite 按需取（含别名/children 的懒查询），
+    # 不把 39 万条词典整个拉进内存。wash 仍走全量 load。
+    needed: set[str] = set()
+    for one in targets:
+        try:
+            hit, _where = state.locate(ds, state.resolve_name(ds, one))
+        except (SystemExit, OSError):
+            continue
+        if hit is None:
+            continue
+        txt = hit.with_suffix(".txt")
+        old_text = txt.read_text(encoding="utf-8", errors="replace") if txt.exists() else st.caption(hit.name)
+        needed.update(normalize_tag(t) for t in parse_caption(old_text or "")[0] if normalize_tag(t))
+    for text in (add, remove, set_text):
+        needed.update(normalize_tag(t) for t in re.split(r"[,，]", text or "") if normalize_tag(t))
+    td = dicts.load_query(ds.cfg, needed)
     batch = len(targets) > 1
     prev_snap = state.latest_snapshot(ds) if apply else None
     if apply:

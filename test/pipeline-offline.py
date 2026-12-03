@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -610,6 +611,74 @@ check(_td2.canonical("sofa") == "couch",
 check(_dicts.alias_chain(_td2, "a") == "c2",
       "load() 之后 alias_chain 仍能跟多级链（a→b→c2）")
 _dicts._CACHE.clear()
+
+# --- SQLite 词典缓存：冷/热/失效 + query_many --------------------------------
+_cache_root = Path(tempfile.mkdtemp(prefix="animasl-dbcache-"))
+_cache_tags = _cache_root / "tags.json"
+_cache_general = _cache_root / "general.csv"
+_cache_aliases = _cache_root / "aliases.json"
+_cache_tags.write_text(json.dumps([
+    {"name": "qipao", "category": 0, "post_count": 100},
+    {"name": "couch", "category": 0, "post_count": 80},
+    {"name": "bangs", "category": 0, "post_count": 0},
+], ensure_ascii=False), encoding="utf-8")
+_cache_general.write_text(
+    "tag,other_names,parent_tag,category_l1,category_l2,post_count\n"
+    "qipao,\"chinese_dress,旗袍\",,服装,连衣裙,120\n"
+    "child_tag,,qipao,服装,连衣裙,30\n", encoding="utf-8")
+_cache_aliases.write_text(json.dumps({"sofa": "couch"}), encoding="utf-8")
+_cache_cfg = {
+    "tag_dict": str(_cache_tags),
+    "danbooru_general": str(_cache_general),
+    "tag_aliases": str(_cache_aliases),
+}
+_dicts._CACHE.clear()
+_db1 = _dicts.load(_cache_cfg)
+_db_path = _cache_root / "tags.json.animasl.sqlite"
+check(_db_path.exists(), "dicts.load 在 <tags.json>.animasl.sqlite 建 SQLite 缓存")
+check(_db1.posts("qipao") == 120 and _db1.children.get("qipao") == {"child_tag"},
+      "SQLite 缓存保留 post_count 取大与 parent→children 关系")
+
+_con = sqlite3.connect(_db_path)
+try:
+    _tables = {r[0] for r in _con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    _cols = [r[1] for r in _con.execute("PRAGMA table_info(tags)")]
+    _indexes = {r[1] for r in _con.execute("PRAGMA index_list(tags)")}
+finally:
+    _con.close()
+check({"tags", "aliases"} <= _tables, "SQLite 有 tags / aliases 表")
+check(_cols == ["name", "category", "post_count", "l1", "l2", "parent"],
+      f"tags 表列与约定一致（实际 {_cols}）")
+check("idx_tags_parent" in _indexes, "SQLite 建了 parent 索引")
+
+_warm_mtime = _db_path.stat().st_mtime_ns
+_db2 = _dicts.load(_cache_cfg)
+check(_db2.posts("qipao") == 120 and _db_path.stat().st_mtime_ns == _warm_mtime,
+      "热加载复用缓存（不重写 SQLite）")
+
+_many = _dicts.query_many(_cache_cfg, ["qipao", "child_tag", "nope"])
+check(set(_many) == {"qipao", "child_tag"} and _many["qipao"]["post_count"] == 120,
+      "query_many 批量返回存在的记录、缺失项不伪造")
+_subset = _dicts.load_query(_cache_cfg, ["chinese_dress"])
+check(_dicts.alias_chain(_subset, "chinese_dress") == "qipao"
+      and _subset.posts("qipao") == 120,
+      "load_query 只为少量标签装载记录，并跟到别名终点")
+check("qipao" in _subset.prefix("qip") and "qipao" in _subset.ending("ao"),
+      "子集词典的前缀/后缀提示仍走 SQLite 全表")
+
+_old_mtime = _cache_tags.stat().st_mtime_ns
+_cache_tags.write_text(json.dumps([
+    {"name": "qipao", "category": 0, "post_count": 130},
+    {"name": "couch", "category": 0, "post_count": 80},
+    {"name": "bangs", "category": 0, "post_count": 0},
+    {"name": "new_tag", "category": 0, "post_count": 7},
+], ensure_ascii=False), encoding="utf-8")
+os.utime(_cache_tags, ns=(_old_mtime + 2_000_000_000, _old_mtime + 2_000_000_000))
+_db3 = _dicts.load(_cache_cfg)
+check(_db3.posts("new_tag") == 7 and _db3.posts("qipao") == 130,
+      "源 tags.json mtime 变化后自动重建缓存")
+_dicts._CACHE.clear()
+shutil.rmtree(_cache_root, ignore_errors=True)
 
 # --- 复盘回归：A1 workSet / A2 epochs / A3 配置差异 / F 续训 ----------------
 # A1：cli.py 曾漏 import re，--work-set 直传 NameError（ruzhai 复盘 A-1）

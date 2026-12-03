@@ -15,6 +15,18 @@ DSH 插件 + skill + agent 预设：**Anima 风格 LoRA 全流程**（下载 →
 | 设置页（浏览器半侧 + 宿主路由 `/anima-lora/api`） | 在 DSH 设置里直接改全部配置项（含凭据），写进 `<home>/.animasl/animasl.config.json`，下次调用即生效 |
 | Python 工具箱 `python/animasl/` | 20 个阶段的确定性实现，可脱离 DSH 直接用 CLI 跑：`python -m animasl.cli --home E:/LoRA_Train <stage>` |
 
+### 长任务进度与取消
+
+- `fetch` / `enrich` / `dedup` / `families` / `thumbs` / `text` 把结构化进度写到 **stderr**
+  （`@@PROGRESS {"done":42,"total":200,"msg":"detect"}`），stdout 仍只留机器可读结果。
+  `anima_stage` / `anima_job` 的返回值带 `progress: {done,total,percent,etaSeconds,phase}`，
+  `anima_status` 的运行列表也会显示当前百分比。
+- 运行元数据与 PID 持久化在 `<runtimeDir>/jobs.json`（默认 `<home>/.animasl/jobs.json`）。
+  DSH 重启后 `anima_job` 仍能列出上次的后台任务；PID 已消失的会明确标成「宿主重启后失联」，
+  不会假装成功。
+- `anima_job({ runId, cancel:true })` 终止运行中的进程树（Windows 用 `taskkill /T`，
+  text 阶段拉起的 ML 子进程也会一起结束），长任务中途放弃不用重启 DSH。
+
 ## 安装
 
 安装走 GitHub（与其他自研插件一致），在 DSH 里执行：
@@ -25,6 +37,11 @@ dsh plugin --profile desktop add github:Nana7mi0721/anima-style-lora-workflow-bu
 ```
 
 也可以用桌面端 设置 → 插件 的图形界面安装。安装后新建一个 agent，预设选「Anima风格LoRA全流程」。
+
+安装完成后跑一次技能目录安装（`npm run install:skills`，见下文「技能目录」）。插件运行的
+最低环境是 **Node.js 24.22.3+**（DSH 0.2.3 起的要求；桌面端自带运行时，源码自测需要同版本）
+与 **DSH 0.2.3-alpha.2 或更新**（本仓库按本地 `app.asar` 的 `cordis 4.2.0-alpha.1` /
+`dsh-tools 0.2.3-alpha.2` 接口校准）。
 
 源码工作区在 `E:\Study\github program\for dsh\anima style lora workflow bundle`，
 只用于修改源码；改动后 commit + push 到 GitHub，再用
@@ -57,10 +74,12 @@ npm run test:live     # 额外跑 text 干跑（慢，要 torch）
 npm run test:client   # 设置页浏览器半侧：假 React 渲染 + 断言发出的请求
 npm run test:route    # 设置页宿主路由：真起 http server + 真 Python CLI（含信任栅栏）
 npm run test:route:doctor  # 上面那条再加一次真 doctor（慢约 1 分钟）
-npm run test:py       # 离线：Cloudflare 挑战识别 + curl 参数 + cookie 域隔离 + 凭据优先级
+npm run test:py       # 离线：Cloudflare 挑战识别 + curl 参数 + cookie 域隔离 + 凭据 + WO-06 网络并发
 npm run test:params   # 离线：参数矩阵（哪些阶段不吃 apply）+ 两个工具的返回 schema 一致 + 图桶扫描
+npm run test:jobs     # 离线：@@PROGRESS 解析 + jobs.json 持久化/重启恢复 + anima_job cancel
+npm run test:skills   # 离线：anima_doctor 的外部 Skill 检查（ANIMASL_SKILLS_DIR / $DSH_HOME/skills）
 npm run test:pipeline # 离线端到端：init→…→verify→dict-check→makecfg（临时数据集，跑完自删）
-npm run test:all      # 上面全部（check:patch + params + client + route + py + pipeline + smoke）
+npm run test:all      # 上面全部（check:patch + params + jobs + skills + client + route + py + pipeline + smoke）
 ```
 
 `npm run test:py` / `test:pipeline` 需要带 `requests` / `Pillow` 的解释器（本机是
@@ -75,7 +94,7 @@ init → import（含"跳过非图"与"拒绝 src=数据集根"）→ rename →
 **人工删掉的标签不复活**、`refreshSource` 才整体重洗、A 源体检告警、`wash_diff.csv` 快照差异）
 → exclude（淘汰 / `undo` 回原桶 / `missing` 补账）→ fix-caption 三种用法 →
 verify → dict-check → makecfg（LR 超区间报错、`allowOutOfBand` 放行、`preflight.txt` 的
-差异段），共 147 条断言，跑完删现场（`--keep` 保留）。`families` / 参数修复各自有离线回归：`test/families-offline.py`（46 项）、`test/wash-fixes-offline.py`（30 项）、`test/curate-fixes-offline.py`（36 项）、`test/net-fixes-offline.py`（31 项，ZIP+Range / 差分取法 / enrich 反查，全 fake 不联网）。它抓到过：`import`/`fetch` 其实没有
+差异段），共 161 条断言，跑完删现场（`--keep` 保留）。`families` / 参数修复各自有离线回归：`test/families-offline.py`（52 项）、`test/wash-fixes-offline.py`（30 项）、`test/curate-fixes-offline.py`（58 项）、`test/net-fixes-offline.py`（31 项）+ `test/net-wo06-offline.py`（20 项，代理缓存 / 令牌桶 / 批量 md5 / yande 优先，全 fake 不联网）、`test/text-batch-offline.py`（16 项，三段式批处理只用 3 个子进程）、`test/text-fp-offline.py`（5 项，纯白条/低边缘误检过滤）。它抓到过：`import`/`fetch` 其实没有
 `apply`、wash 会把标签规范成空格形、缩略图落在 `_pipeline/thumbs` 而不是数据集根、
 `exclude --undo` 把图恢复到 `images/` 而不是它原来的桶（`user_deleted.json` 当时没记 `bucket`）。
 
@@ -106,31 +125,53 @@ verify → dict-check → makecfg（LR 超区间报错、`allowOutOfBand` 放行
   改动过的键可以一键「恢复默认」（= 从 runtime 层删掉这个键，回落到 bundle/内置默认）。
 - `creds` 是**凭据分组**：danbooru 用户名 + API key、exhentai 三项
   （`ipb_member_id` / `ipb_pass_hash` / `igneous`）、curl 兜底 UA。密钥类字段是
-  密码框，旁边有「显示」开关。它们只落进你本机的运行时配置（不在仓库里），
-  与 `cookies.txt` 二选一即可 —— 优先级是 **设置页 > 环境变量 > cookies.txt**。
+  密码框，旁边有「显示」开关。**`read` 接口只回 `{ "__masked": true, "hint": "****abcd" }`
+  占位，明文密钥永不进浏览器响应**；占位原样回传时写入会被拒绝，避免把真实密钥覆盖成
+  `{"__masked": true}`。它们只落进你本机的运行时配置（不在仓库里），与 `cookies.txt`
+  二选一即可 —— 优先级是 **设置页 > 环境变量 > cookies.txt**。
 - 只读两行：`home`（由 profile 的 `cordis.patch.yml` 行配置决定）与运行时目录。
   路径类字段旁边有「存在 / 不存在」标记，点「跑一次体检」能在页面里看
   `anima_doctor` 的完整输出。
 - 通路：宿主半侧 `lib/settings.js` 在 `/anima-lora/api` 上注册 prefix 路由
   （`read` / `write` / `probe` / `doctor`），浏览器半侧 `lib/client.js` 手写、
-  只 require 平台 seed 里的 `react`，样式只用宿主的 `--dsw-*` token，
-  所以明暗主题都跟着走。写盘是「临时文件 + rename」的原子替换。
+  只 require 平台 seed 里的 `react`，样式只用宿主的 `--dsw-*` token。样式 `<style>`
+  随组件树渲染（不再注入 `document.head`），DSH 启用 Shadow DOM / 样式隔离时仍然生效；
+  明暗主题跟着 `--dsw-*` 走。写盘是「临时文件 + rename」的原子替换。
 - 为什么不用 DSH 自己的设置 RPC：它不给第三方命名空间提供配置读写
   （`dsh-better-sidebar` 的源码注释也是这么写的），第三方插件必须自建路由。
 
-### skills 挂载路径
+### 技能目录
 
-`cordis.patch.yml` 里预设的 `skill-filesystem` 行用 `customSkillDirs` 挂载本包的 `skills/`。
-`customSkillDirs` 只认绝对路径（skill-filesystem 用 `resolve(root)` 解析，相对路径按
-host 进程 CWD 展开），所以写的是 profile 安装副本的固定位置：
+`customSkillDirs` 只认绝对路径，也不展开 `${VAR}`。`cordis.patch.yml` 因此用 loader 支持
+的 `!!js` 在加载时求值，默认指向 `$DSH_HOME/skills-anima-lora`（未设 `DSH_HOME` 时是
+`~/.dsh/skills-anima-lora`），并允许 `ANIMASL_SKILLS_DIR` 显式覆盖：
 
 ```yaml
-- name: "@deepseek-ai/dsh-skill-filesystem"
-  config: { customSkillDirs: ["C:/Users/REISEN/.dsh/profiles/desktop/node_modules/dsh-anima-style-lora/skills"] }
+- id: skill-filesystem
+  name: "@deepseek-ai/dsh-skill-filesystem"
+  config:
+    customSkillDirs:
+      - !!js process.env.ANIMASL_SKILLS_DIR || (process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/skills-anima-lora'
 ```
 
-安装副本由 pnpm 管理，插件更新后该路径依然有效；源码工作区挪到哪都不影响。
-若 DSH 主目录不是 `%USERPROFILE%\.dsh`，才需要改这一行。
+安装一次（源码工作区与 GitHub 安装副本都适用）：
+
+```bash
+npm run install:skills     # 链接/复制本包 skills/ 到目标目录
+npm run uninstall:skills   # 只删这个脚本装的那一份
+```
+
+优先创建目录链接（Windows 用 junction，源码改动即时生效）；没有权限时退回复制。目标目录
+已有内容且不是本脚本安装的会拒绝覆盖。`ANIMASL_SKILLS_DIR` 可指向别处；换 DSH home 或换
+机器后重跑一次即可，不需要再改 YAML。
+
+### 终端与 apply_patch
+
+预设默认使用 `tool-bash`（Windows 需要 Git Bash 在 PATH 里，或使用仓库里的
+`start-desktop-with-git-bash.cmd`）。要切回 PowerShell 7，设 `ANIMASL_SHELL=pwsh`；这项
+必须与 profile 里的 `bash-sandbox` / `pwsh-sandbox` 宿主执行器成对切换。DSH 0.2.3 起
+`apply_patch` 是 `tool-fs` 的可选工具，本预设显式打开（`applyPatch: true`），与官方
+`standard` 预设一致。
 
 ## 配置
 
@@ -372,7 +413,7 @@ train_configs/<name>/  <name>_lora_stage1.toml + dataset_<name>.toml + train_<na
 
 ## 环境要求
 
-- DSH ≥ 0.2.0-rc.1（`@deepseek-ai/dsh-tools` peer）
+- DSH ≥ 0.2.3-alpha.2（`@deepseek-ai/dsh-tools` peer；Node.js ≥ 24.22.3）
 - **ML venv（torch + rfdetr）**：只有「文字检测与修补」阶段用得到，**bundle 里不自带**。
   解释器按 `ml_python` 设置项 → `<home>/.animasl/venv` → `<bundle>/python/.venv` → 数据集解释器
   的顺序找，第一个存在的即中选。推荐放 `<home>/.animasl/venv`（放 bundle 里重装会被覆盖）：
@@ -402,6 +443,9 @@ train_configs/<name>/  <name>_lora_stage1.toml + dataset_<name>.toml + train_<na
 - 下载：danbooru 用设置页的「凭据」分组填用户名 + API key（或 `DANBOORU_LOGIN`/`DANBOORU_API_KEY`）；pawchive/exhentai 需要 cookie，且 **pawchive CDN 可能需要代理；若 SSL 全挂就直接用 `archiveMode:zip`**（帖子附件 ZIP 是唯一通道）
 
 跑 `anima_doctor` 可以一次性体检上述每一项（含下面这张表的"凭据配没配"）。
+它还会检查 persona 路由的三个外部 skill（`anima-style-lora-caption`、`anima-lora-auto-caption`、
+`anima-lora-config`）是否在 DSH 的 skill 根目录（`ANIMASL_SKILLS_DIR`、`$DSH_HOME/skills`、
+`~/.agents/skills`）里；缺失时会直接给安装路径提示。
 
 ### danbooru 的 Cloudflare：为什么需要 curl 兜底
 

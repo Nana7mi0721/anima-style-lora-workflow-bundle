@@ -19,14 +19,81 @@ import re
 import struct
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import quote
 
 from . import net
+from .progress import emit as progress_emit
 
 MAX_PATH_LEN = 250
 RAW_POOL_SLACK = 1.7
+DEFAULT_CONCURRENCY = 4
+
+
+def concurrency(cfg) -> int:
+    """`net.concurrency` worker count (default 4; 1 forces serial execution)."""
+    value = None
+    try:
+        net_cfg = cfg.get("net", {}) if cfg is not None else {}
+        if isinstance(net_cfg, dict):
+            value = net_cfg.get("concurrency")
+        if value is None:
+            value = cfg.get("net.concurrency")
+    except Exception:
+        value = None
+    if value is None:
+        return DEFAULT_CONCURRENCY
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CONCURRENCY
+    return max(1, number)
+
+
+def _parallel_map(cfg, fn, items: list, on_done=None) -> list:
+    """Run `fn` over items, returning results in the original order.
+
+    `on_done(done, total)` fires as each item finishes (not after the whole
+    batch), so downloads can report real progress to anima_job.
+    """
+    workers = concurrency(cfg)
+    if workers <= 1 or len(items) <= 1:
+        out = []
+        for index, item in enumerate(items, 1):
+            out.append(fn(item))
+            if on_done is not None:
+                on_done(index, len(items))
+        return out
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results: list = [None] * len(items)
+        futures = {pool.submit(fn, item): index for index, item in enumerate(items)}
+        for done, future in enumerate(as_completed(futures), 1):
+            results[futures[future]] = future.result()
+            if on_done is not None:
+                on_done(done, len(items))
+        return results
+
+
+def _limit_session(s: Any, url: str) -> None:
+    """Apply the host token bucket even when a test replaces `fetch.net`."""
+    fn = getattr(net, "acquire_session", None)
+    if fn is not None:
+        try:
+            fn(s, url)
+        except Exception:
+            pass
+
+
+def _download_job(s: Any, url: str, dest: Path,
+                  referer: str = "") -> tuple[bool, int]:
+    try:
+        if referer:
+            return net.download_with_referer(s, url, dest, referer=referer)
+        return net.download(s, url, dest)
+    except Exception:
+        return False, 0
 
 
 # --------------------------------------------------------------------------
@@ -366,7 +433,7 @@ def fetch_yandere(cfg, ds, tags: str, limit: int, dry_run: bool = False,
     rows: list[dict] = []
     used: set[str] = set()
     ok = fail = 0
-    for idx, post in enumerate(keep, 1):
+    for post in keep:
         url = _yande_source(post)
         tags_all = (post.get("tags") or "").split()
         ext = ext_of(url or ".jpg")
@@ -392,15 +459,28 @@ def fetch_yandere(cfg, ds, tags: str, limit: int, dry_run: bool = False,
         }
         if dry_run:
             row["status"] = "planned"
-        else:
-            good, size = net.download(s, url, ds.raw_dir / fname)
+        rows.append(row)
+
+    if not dry_run and rows:
+        results = _parallel_map(
+            cfg,
+            lambda row: _download_job(s, row["url"], ds.raw_dir / row["filename"]),
+            rows,
+            on_done=lambda done, total: progress_emit(done, total, "fetch"),
+        )
+        for idx, (row, (good, size)) in enumerate(zip(rows, results), 1):
             row["status"] = "ok" if good else "failed"
             row["bytes"] = size or row["bytes"]
             ok, fail = (ok + 1, fail) if good else (ok, fail + 1)
-            time.sleep(0.5)
-        rows.append(row)
-        if idx % 25 == 0 or idx == len(keep):
+            if idx % 25 == 0 or idx == len(keep):
+                print(f"  [{idx}/{len(keep)}] ok={ok} failed={fail}")
+    elif dry_run:
+        if keep:
+            progress_emit(len(keep), len(keep), "fetch")
+        for idx in range(25, len(keep) + 1, 25):
             print(f"  [{idx}/{len(keep)}] ok={ok} failed={fail}")
+        if keep and len(keep) % 25:
+            print(f"  [{len(keep)}/{len(keep)}] ok={ok} failed={fail}")
     return {"rows": rows, "kept": len(keep), "dropped": len(dropped), "ok": ok, "failed": fail}
 
 
@@ -438,10 +518,11 @@ def fetch_danbooru(cfg, ds, tags: str, limit: int, dry_run: bool = False) -> dic
     posts = posts[:limit]
 
     rows: list[dict] = []
+    downloads: list[tuple[dict, str, str]] = []
     used: set[str] = set()
     ok = fail = 0
     from_source = 0
-    for idx, post in enumerate(posts, 1):
+    for post in posts:
         url = post.get("file_url") or post.get("large_file_url") or ""
         # 新帖常见 `file_url` 为 null（未通过审核的 banned/受限帖，或 API 只给部分字段）。
         # 这时回源到 `source`（pixiv 原图直链）还能救回来一张图 —— 真实使用里
@@ -484,19 +565,27 @@ def fetch_danbooru(cfg, ds, tags: str, limit: int, dry_run: bool = False) -> dic
         if dry_run:
             row["status"] = "planned"
         else:
-            if url:
-                good, size = net.download(s, url, ds.raw_dir / fname)
-            else:
-                # pixiv 直链：不带 Referer 一律 403；用同一 session 起一次带头的请求
-                good, size = net.download_with_referer(
-                    s, fetch_url, ds.raw_dir / fname, referer="https://www.pixiv.net/")
+            downloads.append((row, fetch_url,
+                              "" if url else "https://www.pixiv.net/"))
+        rows.append(row)
+
+    if downloads and not dry_run:
+        results = _parallel_map(
+            cfg,
+            lambda job: _download_job(s, job[1], ds.raw_dir / job[0]["filename"],
+                                      referer=job[2]),
+            downloads,
+            on_done=lambda done, total: progress_emit(done, total, "fetch"),
+        )
+        for (row, _url, _referer), (good, size) in zip(downloads, results):
             row["status"] = "ok" if good else "failed"
             row["bytes"] = size or row["bytes"]
             ok, fail = (ok + 1, fail) if good else (ok, fail + 1)
-            time.sleep(0.4)
-        rows.append(row)
-        if idx % 25 == 0 or idx == len(posts):
-            print(f"  [{idx}/{len(posts)}] ok={ok} failed={fail}"
+    for idx, _row in enumerate(rows, 1):
+        if dry_run and (idx % 25 == 0 or idx == len(rows)):
+            progress_emit(idx, len(rows), "fetch")
+        if idx % 25 == 0 or idx == len(rows):
+            print(f"  [{idx}/{len(rows)}] ok={ok} failed={fail}"
                   + (f"  (回源 {from_source})" if from_source else ""))
     if from_source:
         print(f"  {from_source} 张没有 file_url，已回源到 source（pixiv 直链带 Referer）")
@@ -564,6 +653,7 @@ def _range_bytes(s, url: str, start: int, end: int, retries: int = 4,
     last: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
+            _limit_session(s, url)
             resp = s.get(url, headers={"Range": f"bytes={start}-{end}"}, timeout=180)
             code = int(getattr(resp, "status_code", 200))
             data = _resp_bytes(resp)
@@ -586,12 +676,14 @@ def _head_size(s, url: str, retries: int = 3, sleep: float = 1.5) -> int:
         try:
             head = getattr(s, "head", None)
             if head is not None:
+                _limit_session(s, url)
                 resp = head(url, timeout=90)
                 if int(getattr(resp, "status_code", 200)) < 400:
                     hdrs = getattr(resp, "headers", None) or {}
                     length = hdrs.get("Content-Length") or hdrs.get("content-length")
                     if length:
                         return int(length)
+            _limit_session(s, url)
             resp = s.get(url, headers={"Range": "bytes=0-0"}, timeout=90)
             hdrs = getattr(resp, "headers", None) or {}
             crange = str(hdrs.get("Content-Range") or hdrs.get("content-range") or "")
@@ -744,7 +836,6 @@ def _paw_http_post(s, ds, post: dict, plan: list[dict]) -> list[dict]:
         if not good:
             row["reason"] = "cdn-failed"
         rows.append(row)
-        time.sleep(0.6)
     return rows
 
 
@@ -794,7 +885,6 @@ def _paw_zip_post(s, ds, post: dict, plan: list[dict]) -> list[dict]:
                           "zip": os.path.basename(str(att.get("name") or "")),
                           "entry": ent["name"], "crc": ent["crc"]}
         rows.append(row)
-        time.sleep(0.2)
     return rows
 
 
@@ -869,6 +959,7 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
     covers_skipped = 0
     archives: dict[str, dict] = {}
     zip_posts = 0
+    jobs: list[dict] = []
     for idx, post in enumerate(posts, 1):
         files: list[dict] = []
         if post.get("file"):
@@ -899,7 +990,12 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
             })
         if not plan:
             continue
-        pid = str(post["id"])
+        jobs.append({"idx": idx, "post": post, "plan": plan, "pid": str(post["id"])})
+
+    def run_post(job: dict) -> tuple[list[dict], str]:
+        post = job["post"]
+        plan = job["plan"]
+        pid = job["pid"]
         got: list[dict] = []
         used_mode = "zip" if mode == "zip" else "http"
         if dry_run:
@@ -921,6 +1017,18 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
                     used_mode = "zip"
                 else:
                     print(f"    ! 帖 {pid}: 直连与 ZIP 都没拿到图")
+        return got, used_mode
+
+    if not dry_run:
+        results = _parallel_map(cfg, run_post, jobs,
+                                on_done=lambda done, total: progress_emit(done, total, "fetch"))
+    else:
+        results = []
+        for pos, job in enumerate(jobs, 1):
+            results.append(run_post(job))
+            progress_emit(pos, len(jobs), "fetch")
+    for job, (got, used_mode) in zip(jobs, results):
+        pid = job["pid"]
         good = sum(1 for r in got if r.get("status") in ("ok", "planned"))
         bad = sum(1 for r in got if r.get("status") == "failed")
         ok += good
@@ -929,6 +1037,7 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
             zip_posts += 1
         archives[pid] = {"mode": used_mode, "files": good, "failed": bad}
         rows.extend(got)
+        idx = job["idx"]
         if idx % 10 == 0 or idx == len(posts):
             print(f"  [{idx}/{len(posts)}] files={len(rows)} ok={ok} failed={fail}"
                   + (f"  zip_posts={zip_posts}" if zip_posts else ""))
@@ -1005,6 +1114,7 @@ def fetch_exhentai(cfg, ds, gallery: str, limit: int = 0, dry_run: bool = False,
     used: set[str] = set()
     ok = fail = 0
     for idx, page in enumerate(pages, 1):
+        progress_emit(idx, len(pages), "fetch")
         r = s.get(page, timeout=60)
         img = re.search(r'<img id="img" src="([^"]+)"', r.text)
         orig = re.search(r'<a href="([^"]+)">\s*Download original', r.text) or \

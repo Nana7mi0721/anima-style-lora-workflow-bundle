@@ -1,12 +1,12 @@
 {
   "name": "dsh-anima-style-lora",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "DSH bundle: Anima 风格 LoRA 全流程预设（下载 → 筛选 → 去重/去文字 → 打标洗标 → 训练配置三件套）",
   "license": "MIT",
   "engines": {
-    "node": ">=22.19"
+    "node": ">=24.22.3"
   },
   "exports": {
     ".": "./lib/index.js",
@@ -17,6 +17,7 @@
   "files": [
     "lib",
     "python",
+    "scripts",
     "skills",
     "test",
     "cordis.patch.yml",
@@ -29,18 +30,24 @@
     "test:client": "node test/client-smoke.mjs",
     "test:route": "node test/settings-route.mjs",
     "test:route:doctor": "node test/settings-route.mjs --doctor",
-    "test:py": "python test/net-offline.py",
+    "test:py": "python test/net-offline.py && python test/net-wo06-offline.py",
     "test:families": "python test/families-offline.py",
     "test:fixes": "python test/curate-fixes-offline.py && python test/wash-fixes-offline.py && python test/net-fixes-offline.py",
-    "test:all": "npm run check:patch && npm run test:params && npm run test:client && npm run test:route && npm run test:py && npm run test:families && npm run test:fixes && npm run test:pipeline && npm test",
+    "test:textbatch": "python test/text-batch-offline.py",
+    "test:textfp": "python test/text-fp-offline.py",
+    "test:skills": "python test/doctor-skills-offline.py",
+    "test:jobs": "node --import ./test/stub/register.mjs test/jobs-offline.mjs",
+    "test:all": "npm run check:patch && npm run test:params && npm run test:jobs && npm run test:skills && npm run test:client && npm run test:route && npm run test:py && npm run test:families && npm run test:fixes && npm run test:textbatch && npm run test:textfp && npm run test:pipeline && npm test",
     "check:patch": "node test/check-patch.mjs",
+    "install:skills": "node scripts/install-skills.mjs",
+    "uninstall:skills": "node scripts/install-skills.mjs --remove",
     "doctor": "node -e \"import('./lib/run.js').then(()=>console.log('ok'))\"",
     "test:params": "node --import ./test/stub/register.mjs test/params.mjs",
     "test:pipeline": "python test/pipeline-offline.py"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1"
+    "@deepseek-ai/cordis": "~4.2.0-alpha.1",
+    "@deepseek-ai/dsh-tools": ">=0.2.3-alpha.2 <0.3.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

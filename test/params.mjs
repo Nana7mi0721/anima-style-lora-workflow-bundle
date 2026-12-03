@@ -10,12 +10,16 @@
  *
  *   node --import ./test/stub/register.mjs test/params.mjs
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, buildArgs, datasetFacts, stageParamError } from '../lib/run.js'
 import { registerAnimaTools } from '../lib/tools.js'
 
+const bundleRoot = fileURLToPath(new URL('..', import.meta.url))
 const errors = []
 function check(ok, message) {
   if (!ok) errors.push(message)
@@ -109,6 +113,16 @@ for (const key of Object.keys(RUN_OUTPUT_PROPERTIES)) {
 }
 check(Object.keys(jobSchema).length === Object.keys(stageSchema).length,
   'anima_job 与 anima_stage 输出 schema 完全一致')
+// WO-08：进度与取消必须出现在 schema 和 anima_job 参数里
+check(jobSchema.progress?.type === 'object' && jobSchema.progress?.additionalProperties === false,
+  '输出 schema 声明 progress 对象')
+for (const key of ['done', 'total', 'percent', 'etaSeconds', 'phase']) {
+  check(Object.keys(jobSchema.progress?.properties ?? {}).includes(key),
+    `progress schema 含 ${key}`)
+}
+check(Object.keys(jobSchema).includes('cancelled'), '输出 schema 声明 cancelled')
+const jobTool = defs.get('anima_job')
+check(jobTool.parameters.cancel?.type === 'boolean', 'anima_job 接受 cancel:true')
 
 // ---- 4. 图桶扫描 + status 渲染（复盘痛点 4/5）-------------------------------
 // 上次真实使用把 142 条成品 caption 放在 clean/ 与 watermark/ 里，images/ 是空的，
@@ -139,11 +153,47 @@ check(facts.bucketImages === 2 && facts.bucketCaptions === 2,
 check(facts.images === 0 && facts.raw === 1, '空 images/ 与 00_raw 仍各按各的算')
 check(facts.reports.some((r) => r.name === 'wash_report.csv' && r.rows === 2), '报告行数照旧数得对')
 
+// status --json 必须和 datasetFacts() 完全同字段、同值（Node 同步扫描是兜底，不是第二套口径）
+const py = process.env.PYTHON || 'python'
+const cliEnv = {
+  ...process.env,
+  PYTHONPATH: [join(bundleRoot, 'python'), process.env.PYTHONPATH].filter(Boolean).join(process.platform === 'win32' ? ';' : ':'),
+  PYTHONIOENCODING: 'utf-8',
+}
+const cliStatus = spawnSync(
+  py,
+  ['-X', 'utf8', '-m', 'animasl.cli', '--home', tmpHome, 'status', '--dataset', 't', '--json'],
+  { cwd: join(bundleRoot, 'python'), env: cliEnv, encoding: 'utf8', timeout: 30000 },
+)
+let cliFacts
+try {
+  cliFacts = JSON.parse(cliStatus.stdout ?? '')
+} catch {}
+check(cliStatus.status === 0 && isDeepStrictEqual(cliFacts, facts),
+  `status --json 与 datasetFacts 同值（exit ${cliStatus.status}；${(cliStatus.stderr ?? '').trim().split('\n').slice(-1)[0] ?? ''}）`)
+
+const ghostStatus = spawnSync(
+  py,
+  ['-X', 'utf8', '-m', 'animasl.cli', '--home', tmpHome, 'status', '--dataset', 'ghost', '--json'],
+  { cwd: join(bundleRoot, 'python'), env: cliEnv, encoding: 'utf8', timeout: 30000 },
+)
+check(ghostStatus.status === 0 && !existsSync(join(tmpHome, 'datasets', 'ghost')),
+  'status --json 只读：不存在的数据集不会被 mkdir')
+
+const statusRuntime = {
+  home: tmpHome,
+  pythonDir: join(bundleRoot, 'python'),
+  runtimeDir: join(tmpHome, '.animasl'),
+  python: '',
+  mlPython: '',
+  animaLoraDir: '',
+}
+
 const defs2 = new Map()
 registerAnimaTools({
   tools: { register: (def) => { defs2.set(def.name, def); return () => defs2.delete(def.name) } },
   effect: (fn) => fn(),
-}, { resolve: () => ({ home: tmpHome }) })
+}, { resolve: () => statusRuntime })
 const statusTool = defs2.get('anima_status')
 const statusValue = await statusTool.execute({ dataset: 't' }, { signal: undefined })
 const statusText = statusTool.output.render({ dataset: 't' }, statusValue)
@@ -156,6 +206,16 @@ check(facts.disk && facts.disk.data > 0 && facts.disk.total >= facts.disk.data,
 check(/占用: 共 .+｜ 数据 .+（clean .+、watermark .+）\s*｜\s*_pipeline/.test(statusText),
   `anima_status 渲染占用行（${JSON.stringify(statusText.split('\n').find((l) => l.startsWith('占用:')) ?? '')}）`)
 check(/可回收\/可归档/.test(statusText), 'anima_status 指出可回收/可归档的部分')
+
+// 状态子命令不可用（测试替身没有 pythonDir/runtimeDir）时，必须静默退回同步 datasetFacts
+const defs3 = new Map()
+registerAnimaTools({
+  tools: { register: (def) => { defs3.set(def.name, def); return () => defs3.delete(def.name) } },
+  effect: (fn) => fn(),
+}, { resolve: () => ({ home: tmpHome }) })
+const fallbackValue = await defs3.get('anima_status').execute({ dataset: 't' }, { signal: undefined })
+check(fallbackValue.raw === 1 && fallbackValue.captions === 0 && fallbackValue.strays === 0,
+  'anima_status 在 status --json 不可用时退回 datasetFacts')
 rmSync(tmpHome, { recursive: true, force: true })
 
 console.log(errors.length === 0

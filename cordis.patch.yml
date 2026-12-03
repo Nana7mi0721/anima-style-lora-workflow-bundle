@@ -7,19 +7,19 @@
 #
 # 装到 profile 后：新建 agent 时选「Anima风格LoRA全流程」即可。
 # skills 随包提供，通过 skill-filesystem 的 customSkillDirs 挂载（rank 300，项目根之后、用户根之前）。
-# customSkillDirs 只认绝对路径（相对路径按 host 进程 CWD 解析，不可用）。下面填的是
-# **源码工作区**路径（本机开发时改仓库文件即刻生效）。若从 GitHub 装到 profile、想让 skill
-# 跟着装机副本走，把这一行换成 profile 里的安装副本路径：
-#   C:/Users/REISEN/.dsh/profiles/desktop/node_modules/dsh-anima-style-lora/skills
-# （两条都写会扫到两份同名 skill，所以只留一条。）若 DSH 主目录不是默认 %USERPROFILE%\.dsh，
-# 把上面 profile 段换成实际路径。
+# customSkillDirs 只认绝对路径，且不做 ${VAR} 展开；这里用 loader 的 `!!js` 在加载时求值：
+#   1. ANIMASL_SKILLS_DIR 显式覆盖（源码开发时指向仓库 skills/）
+#   2. 默认 $DSH_HOME/skills-anima-lora（未设 DSH_HOME 时退回 ~/.dsh）
+# 安装后跑一次 `npm run install:skills`：它把仓库 skills/ 链接（Windows 用 junction，
+# 失败则复制）到上面这个目录，升级 DSH 或换机器后重跑即可，不再把源码路径写进发行包。
 
 - insert:
     - id: dsh-anima-style-lora
       name: dsh-anima-style-lora
       config:
-        home: E:/LoRA_Train
-        animaLoraDir: E:/LoRA_Train/anima_lora
+        # ANIMASL_HOME 显式覆盖；默认 ~/LoRA_Train。animaLoraDir 由 lib/index.js
+        # 按 home/anima_lora 推导，不再重复硬编码。
+        home: !!js process.env.ANIMASL_HOME || (process.env.USERPROFILE || process.env.HOME) + '/LoRA_Train'
 
     - id: preset-anima-style-lora
       name: "@deepseek-ai/dsh-agent-preset"
@@ -42,12 +42,12 @@
                 宿主插件 dsh-anima-style-lora 提供四个工具：
                 - `anima_doctor`：环境自检（解释器/权重/词典/代理/训练器）。任何阶段报错或第一次接手，先跑它。
                 - `anima_status`：看数据集现状（00_raw/images/captions/thumbs 数量、**图桶行**、caption 健康度、**占用体检行**（各目录体积 + 点明可回收项）、已完成阶段、_pipeline 报告）。**每个阶段动手前先看它**，不要重复劳动。
-                - `anima_stage`：跑一个阶段（init/fetch/import/enrich/dedup/screen/thumbs/text/text-rollback/rename/wash/review-list/apply-review/fix-caption/exclude/verify/dict-check/synonyms/makecfg 共 19 个）。默认 dry-run，**写盘要显式 apply:true**（`init`/`thumbs` 不吃 apply，`fetch`/`import` 用 `dryRun`）；删除一律是移动到 `_excluded/`，不会真删。传了该阶段不支持的参数会**在执行前**被拒。**图桶**：根下任何含图的子目录（`clean/`、`watermark/`、`latest/`… 与默认的 `images/`）都是数据，默认全部扫；只想处理某个子集就传 `workSet:"clean,watermark"`。**省空间**：`wash keepSnapshots:0`、`makecfg keepBackups:0`、`text keepMasks:true`（默认值见铁律 11 的 `hygiene`）。
-                - `anima_job`：长阶段（fetch/import/text/enrich）用 `detach:true` 启动后拿 runId 续取结果。
+                - `anima_stage`：跑一个阶段（init/fetch/import/enrich/families/dedup/screen/thumbs/text/text-rollback/rename/wash/review-list/apply-review/fix-caption/exclude/verify/dict-check/synonyms/makecfg 共 20 个）。默认 dry-run，**写盘要显式 apply:true**（`init`/`thumbs` 不吃 apply，`fetch`/`import` 用 `dryRun`）；删除一律是移动到 `_excluded/`，不会真删。传了该阶段不支持的参数会**在执行前**被拒。**图桶**：根下任何含图的子目录（`clean/`、`watermark/`、`latest/`… 与默认的 `images/`）都是数据，默认全部扫；只想处理某个子集就传 `workSet:"clean,watermark"`。**省空间**：`wash keepSnapshots:0`、`makecfg keepBackups:0`、`text keepMasks:true`（默认值见铁律 11 的 `hygiene`）。
+                - `anima_job`：长阶段（fetch/import/text/enrich）用 `detach:true` 启动后拿 runId 续取结果；返回 `progress {done,total,percent,etaSeconds,phase}`，进程/PID 记录在 `<home>/.animasl/jobs.json`，DSH 重启后仍可续取。要中途放弃传 `cancel:true`（终止整棵进程树）。
 
                 ## 铁律
                 1. **先看后做**：anima_status → dry-run → 给用户看清单 → apply。跳过 dry-run 直接写盘是禁止的。
-                2. **主代理永不读图**。看图一律：先 `anima_stage thumbs` 生成 ≤1536px 缩略图，再派子代理，**一次一个子代理、一个子代理只看一张图**，用结构化槽位填空提问。直接读 30~50MB 原图会被供应商静默拒绝。
+                2. **主代理永不读图，视觉复核分级**。先 `anima_stage thumbs` 生成 ≤1536px 缩略图。快审默认一次给子代理 **4~6 张**缩略图或 4×4 拼图（`text detectOnly:true` 出 `_pipeline/masks/contact_sheet_*.jpg`），逐图编号按结构化槽位回答；只有 `A=none`、人数/关系冲突、高歧义图才**单图精审**。直接读 30~50MB 原图会被供应商静默拒绝。
                 3. **booru 标签是事实基准**。wash 用 booru 标签当骨架；看图只补「人数/关系/构图/体位细节」这类 booru 覆盖不到的字段；两者冲突时以看图为准但要在报告里写明。看不到的东西不写，绝不编。**本地导入的图（Pixiv/压缩包）没有 booru 标签**，靠 `enrich` 按文件 md5 去 danbooru 反查原帖补回来（必须在 `text` 修补之前跑，改过像素就查不到了；md5 不中会用文件名里的 pixiv id 再兜一次，只认同名同页）；抓下来的图 `fetch` 已经存好标签。**命中率可能很低且这是正常的**——实测 redash 72 张只中 3 张（只发 pixiv 的画师在 booru 上就是没有）。别为此反复重跑，把力气放到看图（B 源）上。**wash 报 `A=none` 占一半以上就是在提醒你这一步没做**（那次只是"格式化 + 压父标签"），先补 A 源再往下走。
                 4. **caption 形态硬约束**：单行、全小写、空格不用下划线、`", "` 分隔、20~45 个标签、触发词 `@xxx` 置首且唯一、无否定式、无质量词。混排自然语言用 `". "` 过渡。**要改某张图的 caption 用 `fix-caption`**（add/remove/set），不要手改 `images/*.txt` 再重跑 `wash`；补标签之前先 `dict-check` 确认标签在 danbooru 真的存在，别凭印象编（**第一次打标前先跑一次 `synonyms apply:true`** 拉 danbooru 活跃别名表，否则 `chinese_dress`/`sofa`/`low_angle` 这类英文历史写法会被一律误报成「词典里没有」）。同一个属性出现多个取值（发色/瞳色/下着/人数）会被 `verify` 报成冲突族，用 `wash prefer:"A"|"C"` 指定留哪边。
                 5. **训练配置只写在 train_configs/<name>/ 四件套**（`<name>_lora_stage1.toml` + `dataset_<name>.toml` + `train_<name>.bat` + `rationale.md`，另出 `preflight.txt` 体检单），用 makecfg 生成，不手写；绝不生成 `noise_offset` / `min_snr_gamma`（Anima 路径不调用），`shuffle_caption` 恒 false，`network_module` 恒 `networks.lora_anima`。
@@ -77,14 +77,21 @@
               maxBytes: 65536
           # 宿主执行器是 bash-sandbox（见 profile patch），工具行必须跟着切：
           # `disabled` 是**条目层**字段（发行版预设写在条目上，写进 config 不会生效）。
+          # 默认 bash；Windows 需要 Git Bash（Git\bin 在 PATH 里，或使用随仓库的
+          # start-desktop-with-git-bash.cmd）。要切回 PowerShell 7：ANIMASL_SHELL=pwsh。
+          # 注意：这和 profile 里 bash-sandbox / pwsh-sandbox 的宿主执行器必须成对切换。
           - id: tool-bash
             name: "@deepseek-ai/dsh-tool-bash"
-            disabled: false
+            disabled: !!js process.env.ANIMASL_SHELL === 'pwsh'
           - id: tool-pwsh
             name: "@deepseek-ai/dsh-tool-pwsh"
-            disabled: true
+            disabled: !!js process.env.ANIMASL_SHELL !== 'pwsh'
           - id: tool-fs
             name: "@deepseek-ai/dsh-tool-fs"
+            config:
+              # DSH 0.2.3 起 apply_patch 是 tool-fs 的可选工具；官方 standard 预设
+              # 打开它，这里跟随，避免 agent 只会零散 edit、不会整段 patch。
+              applyPatch: true
           - id: tool-fs-search
             name: "@deepseek-ai/dsh-tool-fs-search"
             config:
@@ -95,7 +102,7 @@
             name: "@deepseek-ai/dsh-skill-filesystem"
             config:
               customSkillDirs:
-                - "E:/Study/github program/for dsh/anima style lora workflow bundle/skills"
+                - !!js process.env.ANIMASL_SKILLS_DIR || (process.env.DSH_HOME || (process.env.USERPROFILE || process.env.HOME) + '/.dsh') + '/skills-anima-lora'
           - id: tool-skill
             name: "@deepseek-ai/dsh-tool-skill"
           - id: command-goal

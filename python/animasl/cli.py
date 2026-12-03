@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config as cfgmod
@@ -285,6 +286,143 @@ def _list_datasets(cfg: cfgmod.Config) -> int:
     return 0
 
 
+_IMG_NAME = re.compile(r"\.(?:png|jpe?g|webp|gif|bmp|avif)$", re.I)
+
+
+def _names(path: Path) -> list[str]:
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
+
+
+def _count(path: Path, keep) -> int:
+    return sum(1 for name in _names(path) if keep(name))
+
+
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    try:
+        entries = list(os.scandir(path))
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                total += _dir_bytes(Path(entry.path))
+            elif entry.is_file():
+                total += entry.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _dataset_facts(ds) -> dict:
+    """Same fields as lib/run.js:datasetFacts(), but read-only and outside Node."""
+    root = ds.root
+    pipe = ds.pipe_dir
+    reports = []
+    for name in _names(pipe):
+        if not name.endswith(".csv"):
+            continue
+        full = pipe / name
+        try:
+            stat = full.stat()
+            if stat.st_size == 0:
+                rows = 0
+            else:
+                text = full.read_text(encoding="utf-8", errors="replace")
+                rows = max(0, text.count("\n") - 1)
+            modified = datetime.fromtimestamp(stat.st_mtime, timezone.utc).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            continue
+        reports.append({"name": name, "rows": rows, "modified": modified})
+    reports.sort(key=lambda row: row["modified"], reverse=True)
+
+    skip = {"00_raw", "thumbs", "masks", "orig_text"}
+    buckets = []
+    bucket_images = 0
+    bucket_captions = 0
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.is_dir() or entry.name.startswith(("_", ".")) or entry.name in skip:
+            continue
+        files = _names(Path(entry.path))
+        images = sum(1 for name in files if _IMG_NAME.search(name))
+        if not images:
+            continue
+        captions = sum(1 for name in files if name.endswith(".txt"))
+        buckets.append({"name": entry.name, "images": images, "captions": captions})
+        bucket_images += images
+        bucket_captions += captions
+    buckets.sort(key=lambda bucket: (bucket["name"] != "images", bucket["name"]))
+
+    data_bytes = 0
+    for bucket in buckets:
+        bucket["bytes"] = _dir_bytes(root / bucket["name"])
+        data_bytes += bucket["bytes"]
+
+    disk = {
+        "total": _dir_bytes(root),
+        "data": data_bytes,
+        "raw": _dir_bytes(root / "00_raw"),
+        "pipeline": _dir_bytes(pipe),
+        "thumbs": _dir_bytes(pipe / "thumbs"),
+        "masks": _dir_bytes(pipe / "masks"),
+        "origText": _dir_bytes(pipe / "orig_text"),
+        "snapshots": _dir_bytes(pipe / "captions_prev"),
+        "excluded": _dir_bytes(root / "_excluded"),
+    }
+    return {
+        "root": str(root),
+        "raw": _count(root / "00_raw", lambda name: bool(_IMG_NAME.search(name))),
+        "images": _count(root / "images", lambda name: bool(_IMG_NAME.search(name))),
+        "captions": _count(root / "images", lambda name: name.endswith(".txt")),
+        "thumbs": _count(pipe / "thumbs", lambda name: name.endswith(".jpg")),
+        "strays": _count(root, lambda name: bool(_IMG_NAME.search(name))),
+        "reports": reports[:10],
+        "buckets": buckets,
+        "bucketImages": bucket_images,
+        "bucketCaptions": bucket_captions,
+        "disk": disk,
+    }
+
+
+def _status(ds, as_json: bool = False) -> int:
+    if as_json:
+        print(json.dumps(_dataset_facts(ds), ensure_ascii=False))
+        return 0
+    m = manifest.Manifest(ds.manifest_file)
+    counts = {
+        "00_raw": len(ds.raw_images()),
+        "images": len(ds.images()) if ds.images_dir.exists() else 0,
+        "captions": len(list(ds.images_dir.glob("*.txt"))) if ds.images_dir.exists() else 0,
+    }
+    print(f"数据集 {ds.name}  ({ds.root})")
+    print(f"  触发词 {m.trigger or '(未设置)'}   类型 {m.cfg('kind', 'style')}")
+    marks = {"done": "✔", "running": "…", "failed": "✘", "stale": "↻", "preview": "▷"}
+    for stage in manifest.STAGES:
+        st = m.stage_status(stage)
+        mark = marks.get(st, "·")
+        at = m.stage(stage).get("at", "")
+        tail = f"   [{st}{' ' + at if at else ''}]" if st in ("preview", "stale", "failed") else ""
+        print(f"  {mark} {stage:<8} {manifest.STAGE_DOC.get(stage, '')}{tail}")
+    print("  图例：✔ 已完成   ▷ 只跑过 dry-run（没写盘，要 --apply 才算完）"
+          "   ↻ 上游改过需重跑   ✘ 失败   · 未跑")
+    print(f"  图片：00_raw {counts['00_raw']}，images {counts['images']}，"
+          f"caption {counts['captions']}")
+    thumbs = sorted(ds.thumbs_dir.glob("*.jpg")) if ds.thumbs_dir.exists() else []
+    print(f"  缩略图 {len(thumbs)} 张（{ds.thumbs_dir}）"
+          + ("　—— 看图复核只能看这个，别直接读原图" if thumbs else ""))
+    for f in sorted(ds.pipe_dir.glob("*.csv")):
+        n = sum(1 for _ in f.open(encoding="utf-8"))
+        print(f"  报告 {f.name}（{max(0, n - 1)} 行）")
+    return 0
+
+
 _CATEGORY_NAME = {0: "general", 1: "artist", 3: "copyright", 4: "character", 5: "meta"}
 
 
@@ -298,7 +436,7 @@ def _near_tags(td, tag: str, cache: dict, limit: int = 3) -> list[str]:
     prefix = key[:3]
     pool = cache.get(prefix)
     if pool is None:
-        pool = [n for n in td.meta if n[:3] == prefix]
+        pool = td.prefix(prefix)
         cache[prefix] = pool
     if not pool:
         return []
@@ -327,9 +465,7 @@ def _family_hint(td, tag: str, cache: dict, limit: int = 5) -> tuple[str, list[s
             continue
         bucket = cache.get(suf)
         if bucket is None:
-            bucket = sorted(
-                (n for n in td.meta if n.endswith(suf) and td.posts(n) > 50_000),
-                key=lambda n: -td.posts(n))[:400]
+            bucket = td.ending(suf, min_posts=50_000, limit=400)
             cache[suf] = bucket
         head = key[: -len(suf)].split("_")[-1] if "_" in key[: -len(suf)] else key[: -len(suf)]
         # 同族里"修饰词跟它沾边"的优先（white/grey 之于 silver 是语义替换，只能靠 agent 判断）
@@ -357,7 +493,6 @@ def _dict_check(cfg, tags: str, limit: int = 0, ds=None) -> int:
     （`see through`、`fate`、`erect nipples` 这类），只能等 verify --online 才发现。
     补标签之前先查这里，成本是一次词典加载。
     """
-    td = dicts.load(cfg)
     counts: dict[str, int] = {}
     chunks = _split_caption_tags(tags or "")
     source = "命令行"
@@ -376,6 +511,7 @@ def _dict_check(cfg, tags: str, limit: int = 0, ds=None) -> int:
     if not wanted:
         print("[dict-check] 没有要查的标签：用 --tags 给一批，或 --dataset 让它在 caption 里收集")
         return 0
+    td = dicts.load_query(cfg, wanted)
 
     # 别名表：词典里查不到、但 wash 会归一成现行形的写法（照写也没问题）
     rules = wash.load_rules(ds) if ds is not None else wash.load_rules(None)
@@ -401,7 +537,7 @@ def _dict_check(cfg, tags: str, limit: int = 0, ds=None) -> int:
     near_cache: dict = {}
     for raw_tag in wanted:
         key = wash.lookup_key(raw_tag)
-        rec = td.meta.get(key)
+        rec = td.record(key)
         if rec is None and (key in rating or raw_tag.strip().lower() in rating):
             rating_hit.append(raw_tag)
             continue
@@ -461,7 +597,7 @@ def _dict_check(cfg, tags: str, limit: int = 0, ds=None) -> int:
                     f"{c}({td.posts(c):,})" if td.posts(c) else c for c in cands)
             else:
                 suf, fam = _family_hint(td, name, near_cache)
-                words = [w for w in name.split() if td.meta.get(wash.lookup_key(w))]
+                words = [w for w in name.split() if td.record(wash.lookup_key(w))]
                 if fam:
                     line += f"同族 {suf} 里的高频真实标签：" + "、".join(
                         f"{c}({td.posts(c):,})" for c in fam)
@@ -561,6 +697,11 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "status" and not getattr(args, "dataset", None):
         return _list_datasets(cfgmod.Config.load(home=getattr(args, "home", None)))
 
+    if cmd == "status":
+        cfg = cfgmod.Config.load(home=getattr(args, "home", None))
+        # 只读：状态命令不能顺手 mkdir 数据集目录（DSH 的 anima_status 会频繁调它）。
+        return _status(cfg.dataset(args.dataset), bool(getattr(args, "json", False)))
+
     if cmd == "dict-check" and getattr(args, "tags", ""):
         cfg = cfgmod.Config.load(home=getattr(args, "home", None))
         return _dict_check(cfg, args.tags, getattr(args, "limit", 0), None)
@@ -638,37 +779,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[init] {ds.root}\n       manifest -> {ds.manifest_file}")
         if args.trigger:
             print(f"       触发词 {args.trigger}")
-        return 0
-
-    if cmd == "status":
-        m = manifest.ensure(ds)
-        counts = {
-            "00_raw": len(ds.raw_images()),
-            "images": len(ds.images()) if ds.images_dir.exists() else 0,
-            "captions": len(list(ds.images_dir.glob("*.txt"))) if ds.images_dir.exists() else 0,
-        }
-        if args.json:
-            print(json.dumps({"manifest": m.data, "counts": counts}, ensure_ascii=False, indent=2))
-            return 0
-        print(f"数据集 {ds.name}  ({ds.root})")
-        print(f"  触发词 {m.trigger or '(未设置)'}   类型 {m.cfg('kind', 'style')}")
-        marks = {"done": "✔", "running": "…", "failed": "✘", "stale": "↻", "preview": "▷"}
-        for stage in manifest.STAGES:
-            st = m.stage_status(stage)
-            mark = marks.get(st, "·")
-            at = m.stage(stage).get("at", "")
-            tail = f"   [{st}{' ' + at if at else ''}]" if st in ("preview", "stale", "failed") else ""
-            print(f"  {mark} {stage:<8} {manifest.STAGE_DOC.get(stage, '')}{tail}")
-        print("  图例：✔ 已完成   ▷ 只跑过 dry-run（没写盘，要 --apply 才算完）"
-              "   ↻ 上游改过需重跑   ✘ 失败   · 未跑")
-        print(f"  图片：00_raw {counts['00_raw']}，images {counts['images']}，"
-              f"caption {counts['captions']}")
-        thumbs = sorted(ds.thumbs_dir.glob("*.jpg")) if ds.thumbs_dir.exists() else []
-        print(f"  缩略图 {len(thumbs)} 张（{ds.thumbs_dir}）"
-              + ("　—— 看图复核只能看这个，别直接读原图" if thumbs else ""))
-        for f in sorted(ds.pipe_dir.glob("*.csv")):
-            n = sum(1 for _ in f.open(encoding='utf-8'))
-            print(f"  报告 {f.name}（{max(0, n - 1)} 行）")
         return 0
 
     if cmd == "fetch":
@@ -947,6 +1057,74 @@ def _ml_hint(ml_py: str, stderr: str) -> None:
         print("                    把设置项 ml_python 指向带 torch+rfdetr 的解释器，见 README「ML 依赖」。")
 
 
+EXTERNAL_SKILLS = ("anima-style-lora-caption", "anima-lora-auto-caption", "anima-lora-config")
+
+
+def _skill_roots(cfg=None) -> list[Path]:
+    """DSH 会扫描的本地 skill 根目录（按优先级去重，doctor 只读）。"""
+    roots: list[Path] = []
+    explicit = os.environ.get("ANIMASL_SKILLS_DIR")
+    if explicit:
+        roots.append(Path(explicit).expanduser())
+    dsh_home = Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh")).expanduser()
+    roots.append(dsh_home / "skills-anima-lora")     # cordis.patch.yml 的默认 customSkillDirs
+    roots.append(dsh_home / "skills")                # skill-filesystem 的用户根
+    roots.append(Path.home() / ".agents" / "skills")
+    roots.append(cfgmod.BUNDLE_ROOT / "skills")      # 随包提供的 3 个 skill
+    bases = [Path.cwd()]
+    if cfg is not None:
+        bases.append(Path(cfg.home))
+    for base in bases:
+        roots.append(base / ".dsh" / "skills")
+        roots.append(base / ".agents" / "skills")
+    seen: set[str] = set()
+    out: list[Path] = []
+    for root in roots:
+        try:
+            key = str(root.resolve())
+        except Exception:
+            key = str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(root)
+    return out
+
+
+def _external_skill_status(cfg=None, roots: list[Path] | None = None
+                           ) -> list[tuple[str, Path | None]]:
+    """外部 skill 是否装好：返回 [(name, SKILL.md 路径或 None)]。"""
+    search = roots if roots is not None else _skill_roots(cfg)
+    found: list[tuple[str, Path | None]] = []
+    for name in EXTERNAL_SKILLS:
+        hit = None
+        for root in search:
+            candidate = Path(root) / name / "SKILL.md"
+            if candidate.is_file():
+                hit = candidate
+                break
+        found.append((name, hit))
+    return found
+
+
+def _external_skill_report(cfg=None) -> list[str]:
+    """doctor 的「外部 Skill」段（拆出来是为了离线断言输出形态）。"""
+    lines = ["  外部 Skill      DSH 会从项目 .dsh/skills、用户 skills 与 customSkillDirs 查找"]
+    missing = []
+    for name, hit in _external_skill_status(cfg):
+        if hit is not None:
+            lines.append(f"    {name:<28} OK   {hit}")
+        else:
+            missing.append(name)
+            lines.append(f"    {name:<28} 缺失")
+    if missing:
+        lines.append(f"    ⚠️ 缺 {len(missing)}/{len(EXTERNAL_SKILLS)} 个外部 skill："
+                     "从对应插件/仓库安装到 $DSH_HOME/skills 或 ~/.agents/skills；"
+                     "也可用 ANIMASL_SKILLS_DIR 指向包含这些目录的路径（本包自带的 3 个 skill 用 "
+                     "`npm run install:skills` 安装）")
+    return lines
+
+
 def _doctor(home: str | None = None, proxies: bool = False) -> int:
     cfg = cfgmod.Config.load(home=home)
     print(f"animasl {__import__('animasl').__version__}")
@@ -1082,6 +1260,12 @@ def _doctor(home: str | None = None, proxies: bool = False) -> int:
             print(f"    {entry.name:<16} {desc}{tail}")
         if not seen_ds:
             print("    （还没有已 init 的数据集）")
+
+    # WO-10：persona 路由的外部 skill 不在本仓库里（本包只带 pipeline/source/curate
+    # 三个）。缺了它们，「补标 / 自动打标 / 训练配置」这几步会悄悄没有可用流程，
+    # 所以 doctor 明确报出每个 skill 是否装好、装在哪个根目录下。
+    for line in _external_skill_report(cfg):
+        print(line)
     return 0
 
 

@@ -43,12 +43,17 @@ import hashlib
 import re
 import time
 from pathlib import Path
+from typing import Any
 
 from . import curate, net
 from .fetch import DANBOORU_API, pixiv_id_from_url, post_date
+from .progress import emit as progress_emit
 
 CHUNK = 1 << 20
 SLEEP = 0.35                      # 查询间隔：~3 req/s，远低于 danbooru 认证用户的额度
+MD5_BATCH = 40                    # safe range 20~50; one request returns a whole chunk
+MD5_BATCH_MIN = 20
+MD5_BATCH_MAX = 50
 IMG_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
 # pixiv 下载器的常见命名：<illust_id>_p<page>-标题.png / <illust_id>_p<page>.jpg
 PIXIV_RX = re.compile(r"^(\d+)_p(\d+)", re.I)
@@ -73,6 +78,23 @@ def pixiv_of(name: str) -> tuple[str, int] | None:
     """从文件名解析 (illust_id, page)。`145960069_p2-标题.png` -> ('145960069', 2)。"""
     m = PIXIV_RX.match(Path(name).name)
     return (m.group(1), int(m.group(2))) if m else None
+
+
+def pixiv_candidate(name: str, prev: dict, bucket: str) -> tuple[str, int]:
+    """The pixiv id enrich can try for one image ('' when none).
+
+    Non-yande rows only trust the filename, exactly as before.  A yande row may
+    also carry `pixiv_id`/`source_url`, which is enough to skip the useless md5
+    probe and go straight to `pixiv_id:<id>`.
+    """
+    info = pixiv_of(name)
+    if info:
+        return info
+    if bucket == "yande":
+        pixiv = (str(prev.get("pixiv_id") or "")
+                 or pixiv_id_from_url(str(prev.get("source_url") or "")))
+        return (pixiv, 0) if pixiv else ("", 0)
+    return "", 0
 
 
 def _src_base(post: dict) -> str:
@@ -139,6 +161,81 @@ def lookup(s, md5: str) -> dict | None:
     if not isinstance(data, list) or not data:
         return None
     return data[0]
+
+
+def md5_batch_size(cfg=None) -> int:
+    """Batch size from `net.md5_batch_size` (default 40, clamped to 20~50)."""
+    value = None
+    try:
+        net_cfg = cfg.get("net", {}) if cfg is not None else {}
+        if isinstance(net_cfg, dict):
+            value = net_cfg.get("md5_batch_size")
+    except Exception:
+        value = None
+    if value is None:
+        return MD5_BATCH
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return MD5_BATCH
+    return max(MD5_BATCH_MIN, min(MD5_BATCH_MAX, number))
+
+
+def lookup_many(s, md5s: list[str], batch_size: int = MD5_BATCH) -> dict[str, dict]:
+    """Look up md5s in Danbooru batches; fall back to single lookup on empty/unsupported.
+
+    Danbooru's comma tag syntax is an OR search.  A batch that returns `[]` may mean
+    either "none of these exist" or that this endpoint/account ignored the shorthand;
+    in the latter case the old per-md5 path is still authoritative.  Partial batches
+    are trusted as-is (the returned posts carry their own md5 field).
+    """
+    try:
+        size = max(1, min(MD5_BATCH_MAX, int(batch_size)))
+    except (TypeError, ValueError):
+        size = MD5_BATCH
+    wanted: list[str] = []
+    seen: set[str] = set()
+    for value in md5s:
+        md5 = str(value or "").strip().lower()
+        if md5 and md5 not in seen:
+            seen.add(md5)
+            wanted.append(md5)
+    found: dict[str, dict] = {}
+    for start in range(0, len(wanted), size):
+        chunk = wanted[start:start + size]
+        if len(chunk) == 1:
+            post = lookup(s, chunk[0])
+            if post is not None:
+                found[chunk[0]] = post
+            continue
+        data: Any = None
+        try:
+            data = net.get_json(s, DANBOORU_API,
+                                {"tags": "md5:" + ",".join(chunk), "limit": 200})
+        except Exception:
+            data = None
+        if not isinstance(data, list) or not data:
+            for md5 in chunk:                 # endpoint returned nothing/unsupported
+                post = lookup(s, md5)
+                if post is not None:
+                    found[md5] = post
+            continue
+        hit = 0
+        chunk_set = set(chunk)
+        for post in data:
+            md5 = str(post.get("md5") or "").strip().lower()
+            if md5 in chunk_set:
+                found[md5] = post
+                hit += 1
+        if not hit:                           # non-empty but not usable as a batch answer
+            for md5 in chunk:
+                post = lookup(s, md5)
+                if post is not None:
+                    found[md5] = post
+    return found
+
+
+lookup_batch = lookup_many
 
 
 def source_bucket(row: dict) -> str:
@@ -284,6 +381,29 @@ def _merge(ds, rows: list[dict], force: bool = False) -> int:
     return len(fresh)
 
 
+def _md5_pending_indices(imgs: list[Path], start: int, md5s: list[str],
+                         rmap: dict, meta: dict, force: bool,
+                         want: int) -> list[int]:
+    """Indices worth adding to the next md5 batch, without skipping past `want`."""
+    out: list[int] = []
+    for index in range(start, len(imgs)):
+        key = lookup_key(imgs[index].name, rmap)
+        prev = meta.get(key) or {}
+        if not force and prev.get("tags"):
+            continue
+        md5 = md5s[index]
+        if not force and prev.get("post_id") and str(prev.get("md5") or "") == md5:
+            continue
+        if source_bucket(prev) == "yande":
+            pixiv_id, _page = pixiv_candidate(key, prev, "yande")
+            if yande_post_url(prev) or pixiv_id:
+                continue                  # yande has a cheaper route; md5 is known-useless
+        out.append(index)
+        if len(out) >= want:
+            break
+    return out
+
+
 def cmd_enrich(ds, limit: int = 0, apply: bool = False, force: bool = False,
                sleep: float = SLEEP, no_pixiv: bool = False) -> dict:
     root = curate.working_dir(ds)
@@ -315,7 +435,33 @@ def cmd_enrich(ds, limit: int = 0, apply: bool = False, force: bool = False,
     # 分来源统计：yande 源的 md5 命中率≈0（2/253），混在总命中率里会被彻底掩盖，
     # 所以每张图先定来源桶，查询次数/命中数都记到桶上，报告按桶给命中率。
     stats: dict[str, dict[str, int]] = {k: {"queried": 0, "hit": 0} for k in SOURCE_KEYS}
+    md5s = [file_md5(p) for p in imgs]
+    md5_results: dict[str, dict] = {}
+    md5_checked: set[str] = set()
+    batch_n = md5_batch_size(ds.cfg)
+
+    def ensure_md5_batch(start_idx: int) -> None:
+        """Fetch current + look-ahead md5s in one safe batch."""
+        budget = batch_n
+        if limit:
+            budget = max(1, min(batch_n, limit - queried + 1))
+        pending = _md5_pending_indices(imgs, start_idx, md5s, rmap, meta,
+                                       force, budget)
+        wanted = []
+        for index in pending:
+            md5 = md5s[index]
+            if md5 not in md5_checked and md5 not in wanted:
+                wanted.append(md5)
+        if not wanted:
+            return
+        found = lookup_many(s, wanted, batch_size=batch_n)
+        md5_results.update(found)
+        md5_checked.update(wanted)
+        if sleep:
+            time.sleep(sleep)
+
     for idx, p in enumerate(imgs, 1):
+        progress_emit(idx, len(imgs), "enrich")
         if limit and queried >= limit:
             print(f"  （--limit {limit} 已用完，剩 {len(imgs) - idx + 1} 张没查）")
             break
@@ -329,7 +475,7 @@ def cmd_enrich(ds, limit: int = 0, apply: bool = False, force: bool = False,
                            "post_id": prev.get("post_id") or "",
                            "tags_n": len(prev["tags"])})
             continue
-        md5 = file_md5(p)
+        md5 = md5s[idx - 1]
         if not force and prev.get("post_id") and str(prev.get("md5") or "") == md5:
             skipped += 1
             report.append({"file": p.name, "key": key, "md5": md5, "by": "",
@@ -340,31 +486,35 @@ def cmd_enrich(ds, limit: int = 0, apply: bool = False, force: bool = False,
         stats[bucket]["queried"] += 1
         by, post, pixiv_id = "md5", None, ""
         try:
-            post = lookup(s, md5)
-            time.sleep(sleep)
-            # 第一条支路（yande 源专用）：yande 帖号 → danbooru 的 source URL。
-            # yande 的字节几乎都被重编码过，md5 查不到是常态（实测 2/253），这条才是主路。
-            if post is None and bucket == "yande":
-                yurl = yande_post_url(prev)
+            yurl = yande_post_url(prev) if bucket == "yande" else ""
+            cand_pixiv, cand_page = pixiv_candidate(key, prev, bucket)
+            if bucket == "yande":
+                # yande 的字节几乎都被重编码过，md5 查不到是常态（实测 2/253）。
+                # 有帖号或 pixiv_id 时直接走这两条路；两者都没有才退回 md5。
+                if not yurl and not cand_pixiv:
+                    if md5 not in md5_checked:
+                        ensure_md5_batch(idx - 1)
+                    post = md5_results.get(md5)
+                    by = "md5"
                 if yurl:
                     queried += 1
                     post, by = lookup_yande(s, yurl)
-                    time.sleep(sleep)
+                    if sleep:
+                        time.sleep(sleep)
+            else:
+                if md5 not in md5_checked:
+                    ensure_md5_batch(idx - 1)
+                post = md5_results.get(md5)
             # 第二条支路：文件名里的 pixiv illust id。同一张图被 danbooru 重编码过就永远
             # md5 不中，但 pixiv_id 还在；yande 行还能从 source_url 里取到这个 id。
-            if post is None and not no_pixiv:
-                info = pixiv_of(key)
-                page = info[1] if info else 0
-                if info:
-                    pixiv_id = info[0]
-                elif bucket == "yande":
-                    pixiv_id = (str(prev.get("pixiv_id") or "")
-                                or pixiv_id_from_url(str(prev.get("source_url") or "")))
+            if post is None and not no_pixiv and cand_pixiv:
+                pixiv_id = cand_pixiv
                 if pixiv_id:
                     queried += 1
                     cands = lookup_pixiv(s, pixiv_id)
-                    time.sleep(sleep)
-                    post, how = pick_pixiv(cands, key, page, _size(p))
+                    if sleep:
+                        time.sleep(sleep)
+                    post, how = pick_pixiv(cands, key, cand_page, _size(p))
                     by = how
                     if post is not None and bucket == "yande":
                         by = "yande-pixiv"          # yande 源靠作品 id 找回来，单独计数

@@ -27,12 +27,14 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from . import config as cfgmod
 from . import manifest
 from . import state as pstate
+from .progress import emit as progress_emit
 from .curate import move_excluded, probe_image, write_csv
 
 ML_DIR = Path(__file__).resolve().parent / "ml"
@@ -72,6 +74,141 @@ def _run_safe(py: str, script: Path, args: list[str], timeout: int = 1800) -> tu
         return _run(py, script, args, timeout=timeout), ""
     except Exception as exc:
         return None, str(exc)[:300]
+
+
+def _write_json(path: Path, data) -> None:
+    """Atomic manifest write (a crashed batch must never leave half JSON)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _relay_progress(phase: str, payload: dict) -> None:
+    """把 ML 子进程的 @@PROGRESS 转发出去（标上所属阶段）。"""
+    try:
+        done = int(payload.get("done") or 0)
+        total = int(payload.get("total") or 0)
+    except (TypeError, ValueError):
+        return
+    if total > 0:
+        progress_emit(done, total, phase)
+
+
+def _run_batch(py: str, script: Path, manifest: Path, extra: list[str] | None = None,
+               timeout: int = 7200, on_progress=None) -> tuple[list[dict], str]:
+    """Run one ML script in batch mode; collect its JSONL results.
+
+    The script loads its model exactly once and emits one JSON object per image
+    on stdout (errors included).  Stderr is drained on a thread so a verbose
+    detector cannot fill the pipe and deadlock the child.
+    """
+    cmd = [py, "-X", "utf8", str(script)] + [str(x) for x in (extra or [])] + [
+        "--batch-manifest", str(manifest),
+    ]
+    t0 = time.time()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    out_lines: list[str] = []
+    err_lines: list[str] = []
+
+    def _drain(stream, sink):
+        try:
+            for line in stream:
+                stripped = line.rstrip()
+                if stripped.startswith("@@PROGRESS "):
+                    if on_progress is not None:
+                        try:
+                            payload = json.loads(stripped[len("@@PROGRESS "):])
+                        except Exception:
+                            payload = None
+                        if isinstance(payload, dict):
+                            try:
+                                on_progress(payload)
+                            except Exception:
+                                pass
+                    continue
+                sink.append(stripped)
+                if len(sink) > 400:
+                    del sink[:200]
+        except Exception:
+            pass
+
+    threads = [
+        threading.Thread(target=_drain, args=(proc.stdout, out_lines), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err_lines), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    error = ""
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        error = f"{script.name} timed out after {timeout}s"
+    for thread in threads:
+        thread.join(timeout=5)
+
+    results: list[dict] = []
+    for line in out_lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            parsed["_seconds_batch"] = round(time.time() - t0, 2)
+            results.append(parsed)
+    if proc.returncode not in (0, None) and not error:
+        tail = " | ".join(err_lines[-6:])
+        error = f"{script.name} exit {proc.returncode}: {tail}"[:500]
+    return results, error
+
+
+def _make_contact_sheets(ds, files_by_id, row_by_id, ids, masks_dir: Path,
+                         cols: int = 4, rows: int = 4, cell: int = 384) -> list[Path]:
+    """Compose detectOnly overlays into 4x4 contact sheets for quick visual review."""
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return []
+    entries = []
+    for rid in ids:
+        f = files_by_id[rid][0]
+        overlay = masks_dir / f"{f.stem}.overlay.png"
+        if overlay.exists():
+            entries.append((overlay, row_by_id[rid]))
+    if not entries:
+        return []
+    out: list[Path] = []
+    label_h = 26
+    per_sheet = cols * rows
+    for sheet_index, start in enumerate(range(0, len(entries), per_sheet), 1):
+        chunk = entries[start:start + per_sheet]
+        canvas = Image.new("RGB", (cols * cell, rows * (cell + label_h)), (18, 18, 18))
+        draw = ImageDraw.Draw(canvas)
+        for index, (overlay_path, row) in enumerate(chunk):
+            with Image.open(overlay_path) as overlay:
+                image = overlay.convert("RGB")
+            image.thumbnail((cell - 8, cell - 8), Image.LANCZOS)
+            x = (index % cols) * cell + (cell - image.width) // 2
+            y = (index // cols) * (cell + label_h) + (cell - image.height) // 2
+            canvas.paste(image, (x, y))
+            label = (
+                f"#{start + index + 1} {row['file'][:26]} "
+                f"ratio={row.get('text_area_ratio') or '-'} filter={row.get('filtered') or 0}"
+            )
+            draw.text(((index % cols) * cell + 6, (index // cols) * (cell + label_h) + cell + 4),
+                      label, fill=(235, 235, 235))
+        path = masks_dir / f"contact_sheet_{sheet_index:04d}.jpg"
+        canvas.save(path, format="JPEG", quality=90)
+        out.append(path)
+    return out
 
 
 def cmd_text_rollback(ds, names: str = "", apply: bool = False, work_set=None) -> dict:
@@ -159,6 +296,22 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
     masks_dir = ds.pipe_dir / "masks"
     backup_dir = ds.pipe_dir / "orig_text"
     masks_dir.mkdir(parents=True, exist_ok=True)
+    detect_args = ["--thresholds", thresholds, "--classes", classes, "--dilate", str(dilate)]
+    if detect_only:
+        detect_args.append("--save-overlay")
+    if rules.get("fp_filter", cfg.get("text_fp_filter", True)) is False:
+        detect_args.append("--no-fp-filter")
+    if rules.get("fp_std") is not None:
+        detect_args += ["--fp-std", str(rules["fp_std"])]
+    if rules.get("fp_edge") is not None:
+        detect_args += ["--fp-edge", str(rules["fp_edge"])]
+    if device:
+        detect_args += ["--device", device]
+    if layout_ckpt:
+        detect_args += ["--ckpt", str(layout_ckpt), "--cache-dir", str(cache_dir)]
+    inpaint_args = ["--device", device] if device else []
+    if inpaint_ckpt:
+        inpaint_args += ["--checkpoint", str(inpaint_ckpt)]
 
     # 工作集优先（图桶 = 成品分组；桶布局下 images/ 常常是空的），没有桶才退回 00_raw
     files = ds.work_images(work_set) or ds.raw_images()
@@ -174,119 +327,189 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
         print(f"[text] ! 缺少 ML 脚本：{TEXTDET} / {INPAINT}")
         return {"count": 0, "failed": len(files)}
 
-    rows: list[dict] = []
-    drops: list[tuple[Path, str, dict]] = []
-    used_masks: list[Path] = []   # 本次真的拿去修补的掩膜（成功后可清理）
-    patched = 0
-    failed = 0
-    small = 0  # 检出文字但低于修补阈值、只留 note 的张数
-    t_start = time.time()
     from .curate import load_meta
     meta = load_meta(ds)
-
+    rows: list[dict] = []
+    files_by_id: dict[str, tuple[Path, dict, dict]] = {}
+    row_by_id: dict[str, dict] = {}
     for idx, f in enumerate(files, 1):
+        rid = str(idx)
         info = probe_image(f)
         m = meta.get(f.name, {})
         row = {"file": f.name, "width": info["width"], "height": info["height"],
                "detections": 0, "text_area_ratio": "", "decision": "keep", "patched": 0,
-               "verify_ratio": "", "seconds": "", "notes": ""}
+               "verify_ratio": "", "filtered": 0, "seconds": "", "notes": ""}
+        rows.append(row)
+        files_by_id[rid] = (f, info, m)
+        row_by_id[rid] = row
+
+    used_masks: list[Path] = []
+    patched = 0
+    failed = 0
+    small = 0
+    patched_ids: list[str] = []
+    detect_ids: list[str] = []
+    t_start = time.time()
+
+    # ---- Stage A: detect every image in ONE model-loaded process -----------
+    for rid, (f, _info, _m) in files_by_id.items():
         mask_path = masks_dir / f"{f.stem}.mask.png"
-
         if inpaint_only and mask_path.exists():
-            det, err = None, ""
-            ratio = None
+            row_by_id[rid]["notes"] = "mask-only"
+            row_by_id[rid]["decision"] = "patch"
         else:
-            args = ["--image", str(f), "--out-dir", str(masks_dir), "--thresholds", thresholds,
-                    "--classes", classes, "--dilate", str(dilate)]
-            if device:
-                args += ["--device", device]
-            if layout_ckpt:
-                args += ["--ckpt", str(layout_ckpt), "--cache-dir", str(cache_dir)]
-            det, err = _run_safe(py, TEXTDET, args)
-            ratio = None
+            detect_ids.append(rid)
 
-        if det is not None:
-            ratio = float(det.get("text_area_ratio") or 0.0)
-            row["detections"] = len(det.get("detections") or [])
+    if detect_ids:
+        detect_manifest = ds.pipe_dir / "text_batch_detect.json"
+        _write_json(
+            detect_manifest,
+            [{"id": rid, "image": str(files_by_id[rid][0]), "out_dir": str(masks_dir)}
+             for rid in detect_ids],
+        )
+        print(f"[text] 检测批次 {len(detect_ids)} 张（模型只加载一次）...")
+        detect_seen = [False]
+
+        def _detect_progress(payload: dict) -> None:
+            detect_seen[0] = True
+            _relay_progress("detect 1/3", payload)
+
+        results, batch_err = _run_batch(py, TEXTDET, detect_manifest, detect_args,
+                                        on_progress=_detect_progress)
+        by_id = {str(item.get("id")): item for item in results if item.get("id") is not None}
+        for pos, rid in enumerate(detect_ids, 1):
+            f, _info, m = files_by_id[rid]
+            row = row_by_id[rid]
+            res = by_id.get(rid)
+            if not detect_seen[0]:
+                # 子进程没报进度（旧脚本 / 假脚本）时由编排层兜底
+                progress_emit(pos, len(detect_ids), "detect 1/3")
+            if res is None or res.get("error"):
+                detail = (res or {}).get("error") or batch_err or "batch 没有返回该图"
+                row["notes"] = "detect-failed:" + str(detail)[:160]
+                failed += 1
+                print(f"[text] detect {pos}/{len(detect_ids)} {f.name} 失败：{str(detail)[:90]}")
+                continue
+            ratio = float(res.get("text_area_ratio") or 0.0)
+            row["detections"] = len(res.get("detections") or [])
+            row["filtered"] = int(res.get("filtered_detections") or 0)
             row["text_area_ratio"] = f"{ratio:.4f}"
-            row["seconds"] = det.get("_seconds", "")
-            mask_path = Path(det.get("mask_path") or mask_path)
-        elif err:
-            row["notes"] = "detect-failed:" + err[:160]
-            failed += 1
-            rows.append(row)
-            print(f"[text] {idx}/{len(files)} {f.name} 检测失败：{err[:90]}")
-            continue
+            row["seconds"] = res.get("seconds", "")
+            decision = "keep"
+            if ratio > 0:
+                if ratio > drop:
+                    decision = "drop"
+                elif ratio >= patch_min:
+                    decision = "patch"
+                else:
+                    row["notes"] = (row["notes"] + "|small-text(未达修补阈值)").strip("|")
+                    small += 1
+            row["decision"] = decision
+            if decision == "patch" and not apply:
+                row["notes"] = (row["notes"] + "|dry-run").strip("|")
+            if pos % 10 == 0 or pos == len(detect_ids):
+                print(f"[text] detect {pos}/{len(detect_ids)}  {(time.time() - t_start) / 60:.1f} min  "
+                      f"失败 {failed}")
+        if detect_only:
+            sheets = _make_contact_sheets(ds, files_by_id, row_by_id, detect_ids, masks_dir)
+            if sheets:
+                print(f"[text] detectOnly 拼图预览 {len(sheets)} 张 -> {masks_dir}/contact_sheet_*.jpg")
 
-        if ratio is None:
-            row["notes"] = "mask-only"
-
-        decision = "keep"
-        if ratio is not None and ratio > 0:
-            if ratio > drop:
-                decision = "drop"
-            elif ratio >= patch_min:
-                decision = "patch"
-            else:
-                row["notes"] = (row["notes"] + "|small-text(未达修补阈值)").strip("|")
-                small += 1
-        elif ratio is not None and ratio > drop:
-            decision = "drop"
-        row["decision"] = decision
-
-        # ---- act -------------------------------------------------------
-        if apply and decision == "drop":
-            drops.append((f, "text", {"post_id": m.get("post_id", ""), "source": m.get("source", ""),
-                                      "rule": f"text_area_ratio>{drop}",
-                                      "detail": f"{ratio:.4f} dets={row['detections']}",
-                                      "decided_by": "rule"}))
-            rows.append(row)
-            continue
-
-        if apply and decision == "patch" and not detect_only:
+    # ---- Stage B: inpaint every patch candidate in ONE process -------------
+    if apply and not detect_only:
+        patch_ids = [rid for rid, row in row_by_id.items()
+                     if row["decision"] == "patch" and not row["patched"]]
+        patch_items: list[dict] = []
+        for rid in patch_ids:
+            f, _info, _m = files_by_id[rid]
+            mask_path = masks_dir / f"{f.stem}.mask.png"
+            row = row_by_id[rid]
             if not mask_path.exists():
                 row["notes"] = (row["notes"] + "|no-mask").strip("|")
-            else:
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                bak = backup_dir / f.name
-                if not bak.exists():
-                    shutil.copy2(f, bak)
-                tmp = f.with_name(f.stem + ".patched" + f.suffix)
-                args = ["--image", str(f), "--mask", str(mask_path), "--out", str(tmp)]
-                if device:
-                    args += ["--device", device]
-                if inpaint_ckpt:
-                    args += ["--checkpoint", str(inpaint_ckpt)]
-                res, err = _run_safe(py, INPAINT, args)
-                if res is None:
-                    row["notes"] = (row["notes"] + "|inpaint-failed:" + err[:120]).strip("|")
-                    failed += 1
-                else:
-                    tmp.replace(f)
-                    patched += 1
-                    row["patched"] = 1
-                    used_masks.append(mask_path)
-                    # verify: re-detect on the patched pixels
-                    vargs = ["--image", str(f), "--out-dir", str(masks_dir / "verify"),
-                             "--thresholds", thresholds, "--classes", classes, "--dilate", str(dilate)]
-                    if device:
-                        vargs += ["--device", device]
-                    if layout_ckpt:
-                        vargs += ["--ckpt", str(layout_ckpt), "--cache-dir", str(cache_dir)]
-                    ver, verr = _run_safe(py, TEXTDET, vargs)
-                    if ver is not None:
-                        row["verify_ratio"] = f"{float(ver.get('text_area_ratio') or 0):.4f}"
-                        if float(ver.get("text_area_ratio") or 0) > warn:
-                            row["notes"] = (row["notes"] + "|residual-text").strip("|")
-                    elif verr:
-                        row["notes"] = (row["notes"] + "|verify-failed").strip("|")
-        elif decision == "patch" and not apply:
-            row["notes"] = (row["notes"] + "|dry-run").strip("|")
+                continue
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            bak = backup_dir / f.name
+            if not bak.exists():
+                shutil.copy2(f, bak)
+            tmp = f.with_name(f.stem + ".patched" + f.suffix)
+            patch_items.append({"id": rid, "image": str(f), "mask": str(mask_path), "out": str(tmp)})
 
-        rows.append(row)
-        if idx % 10 == 0 or idx == len(files):
-            print(f"[text] {idx}/{len(files)}  {(time.time() - t_start) / 60:.1f} min  "
-                  f"修补 {patched}  剔除 {len(drops)}  失败 {failed}")
+        if patch_items:
+            inpaint_manifest = ds.pipe_dir / "text_batch_inpaint.json"
+            _write_json(inpaint_manifest, patch_items)
+            print(f"[text] 修补批次 {len(patch_items)} 张（模型只加载一次）...")
+            inpaint_seen = [False]
+
+            def _inpaint_progress(payload: dict) -> None:
+                inpaint_seen[0] = True
+                _relay_progress("inpaint 2/3", payload)
+
+            results, batch_err = _run_batch(py, INPAINT, inpaint_manifest, inpaint_args,
+                                            on_progress=_inpaint_progress)
+            by_id = {str(item.get("id")): item for item in results if item.get("id") is not None}
+            for pos, rid in enumerate([item["id"] for item in patch_items], 1):
+                item = next(it for it in patch_items if it["id"] == rid)
+                f, _info, _m = files_by_id[rid]
+                row = row_by_id[rid]
+                res = by_id.get(rid)
+                out = Path(item["out"])
+                if not inpaint_seen[0]:
+                    progress_emit(pos, len(patch_items), "inpaint 2/3")
+                if res is None or res.get("error") or not out.exists():
+                    detail = (res or {}).get("error") or batch_err or "没有产出修补图"
+                    row["notes"] = (row["notes"] + "|inpaint-failed:" + str(detail)[:120]).strip("|")
+                    failed += 1
+                    continue
+                out.replace(f)
+                patched += 1
+                row["patched"] = 1
+                patched_ids.append(rid)
+                used_masks.append(masks_dir / f"{f.stem}.mask.png")
+            print(f"[text] 修补完成 {patched}/{len(patch_items)}  "
+                  f"{(time.time() - t_start) / 60:.1f} min")
+
+    # ---- Stage C: verify patched pixels in ONE process ---------------------
+    if patched_ids and not detect_only:
+        verify_dir = masks_dir / "verify"
+        verify_manifest = ds.pipe_dir / "text_batch_verify.json"
+        _write_json(
+            verify_manifest,
+            [{"id": rid, "image": str(files_by_id[rid][0]), "out_dir": str(verify_dir)}
+             for rid in patched_ids],
+        )
+        print(f"[text] 复检批次 {len(patched_ids)} 张...")
+        verify_seen = [False]
+
+        def _verify_progress(payload: dict) -> None:
+            verify_seen[0] = True
+            _relay_progress("verify 3/3", payload)
+
+        results, batch_err = _run_batch(py, TEXTDET, verify_manifest, detect_args,
+                                        on_progress=_verify_progress)
+        by_id = {str(item.get("id")): item for item in results if item.get("id") is not None}
+        for pos, rid in enumerate(patched_ids, 1):
+            row = row_by_id[rid]
+            res = by_id.get(rid)
+            if not verify_seen[0]:
+                progress_emit(pos, len(patched_ids), "verify 3/3")
+            if res is None or res.get("error"):
+                row["notes"] = (row["notes"] + "|verify-failed").strip("|")
+                continue
+            vratio = float(res.get("text_area_ratio") or 0)
+            row["verify_ratio"] = f"{vratio:.4f}"
+            if vratio > warn:
+                row["notes"] = (row["notes"] + "|residual-text").strip("|")
+
+    drops: list[tuple[Path, str, dict]] = []
+    if apply:
+        for rid, row in row_by_id.items():
+            if row["decision"] != "drop":
+                continue
+            f, _info, m = files_by_id[rid]
+            drops.append((f, "text", {"post_id": m.get("post_id", ""), "source": m.get("source", ""),
+                                      "rule": f"text_area_ratio>{drop}",
+                                      "detail": f"{row['text_area_ratio']} dets={row['detections']}",
+                                      "decided_by": "rule"}))
 
     write_csv(ds.pipe_dir / "text_report.csv", rows)
     if apply and drops:

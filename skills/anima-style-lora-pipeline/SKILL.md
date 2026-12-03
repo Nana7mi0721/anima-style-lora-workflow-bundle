@@ -200,6 +200,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 1. **每个阶段前**：`anima_status(dataset:"X")` 看数量与报告。若阶段已 done 且输入没变，不要重跑；输入变了（例如又 fetch 了一批）先 `anima_stage(stage:"init", ...)` 让 manifest 把后续阶段标失效，或直接重跑该阶段。
 2. **写盘前必须 dry-run**：不带 `apply` 跑一次，把清单读给用户（尤其 `dedup`/`screen` 的剔除清单、`fetch` 的下载清单）。用户点头后再 `apply:true`。
+2.1 **视觉复核分级，不要一图一代理**：快审默认一次给子代理 **4~6 张** 缩略图或 4×4 拼图（`text detectOnly:true` 会生成 `_pipeline/masks/contact_sheet_*.jpg`），逐图编号按统一槽位回答；只有 `A=none`、人数/关系冲突、高歧义图才单图精审。主代理仍然永不读图。
 3. **长阶段用 detach**：`fetch`（250 张原图 30~50MB/张）和 `text` 会跑很久，用 `anima_stage(..., detach:true)` 拿 runId，再 `anima_job(runId:"...")` 轮询；不要用 shell 后台跑（会被沙箱杀掉或丢日志）。
 4. **阶段之间不要跨**：不要一边 fetch 一边 rename；`rename_map.csv` 是后续所有阶段的对照基准。
 5. 任何异常先 `anima_doctor`，再决定是否重跑。

@@ -41,9 +41,11 @@ the inference convention used by IOPaint / manga-image-translator: input RGB in
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 import numpy as np
@@ -74,6 +76,12 @@ DEFAULT_MAX_RUN = 2048
 # --------------------------------------------------------------------------------------
 def _log(msg: str) -> None:
     print(f"[inpaint] {msg}", file=sys.stderr, flush=True)
+
+
+def _progress(done: int, total: int, msg: str) -> None:
+    """Machine-readable progress line consumed by lib/run.js."""
+    print("@@PROGRESS " + json.dumps({"done": done, "total": total, "msg": msg}, ensure_ascii=False),
+          file=sys.stderr, flush=True)
 
 
 def load_image(path: str) -> Image.Image:
@@ -185,9 +193,16 @@ def _regions_for_mask(mask: np.ndarray, limit: int, cell: int = 1024):
 # inference
 # --------------------------------------------------------------------------------------
 class LamaInpainter:
-    def __init__(self, checkpoint: str, device: str, pad_to: int = 8):
+    def __init__(self, checkpoint: str, device: str, pad_to: int = 8, amp: bool = True):
         self.device = torch.device(device)
         self.pad_to = max(1, int(pad_to))
+        self.amp_dtype = None
+        if device == "cuda" and amp and torch.cuda.is_available():
+            torch.backends.cudnn.benchmark = True
+            try:
+                self.amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            except Exception:
+                self.amp_dtype = torch.float16
         t0 = time.time()
         self.model = build_lama_manga()
         try:
@@ -213,7 +228,20 @@ class LamaInpainter:
         img_t, ph, pw = _reflect_pad_to(img_t, self.pad_to)
         mask_t, _, _ = _reflect_pad_to(mask_t, self.pad_to)
 
-        out = self.model(img_t, mask_t)
+        # Autocast is safe for the conv stack; FourierUnit.forward disables it
+        # internally because cuFFT does not support fp16/bf16 transforms.
+        ctx = (
+            torch.autocast(device_type=self.device.type, dtype=self.amp_dtype)
+            if self.amp_dtype is not None else contextlib.nullcontext()
+        )
+        def _run():
+            with ctx:
+                return self.model(img_t, mask_t)
+        try:
+            out = _run()
+        except (RuntimeError, TypeError) as exc:
+            _log(f"autocast {self.amp_dtype} failed ({exc.__class__.__name__}); retrying fp32")
+            out = self.model(img_t, mask_t)
         out = out[0, :, : h, : w].clamp(0, 1)
         arr = (out.permute(1, 2, 0).float().cpu().numpy() * 255.0).round().astype(np.uint8)
         del img_t, mask_t, out
@@ -296,9 +324,9 @@ def parse_args(argv=None):
         description="Erase masked regions (text, watermarks) from an illustration using a Big-LaMa checkpoint.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    p.add_argument("--image", required=True, help="input image")
-    p.add_argument("--mask", required=True, help="8-bit grayscale mask, non-zero = erase")
-    p.add_argument("--out", required=True, help="output image path")
+    p.add_argument("--image", default=None, help="input image; omit with --batch-manifest")
+    p.add_argument("--mask", default=None, help="8-bit grayscale mask; omit with --batch-manifest")
+    p.add_argument("--out", default=None, help="output image path; omit with --batch-manifest")
     p.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT, help="safetensors LaMa checkpoint")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                    choices=["cuda", "cpu"], help="inference device")
@@ -317,61 +345,45 @@ def parse_args(argv=None):
     p.add_argument("--force-tiled", action="store_true", help="skip the full-resolution attempt")
     p.add_argument("--quality", type=int, default=95,
                    help="JPEG quality when re-encoding (PNG is always lossless)")
+    p.add_argument("--no-amp", action="store_true", help="disable CUDA autocast")
+    p.add_argument("--batch-manifest", default=None,
+                   help="JSON list of {id,image,mask,out}; loads the model once and emits one JSON line per item")
     return p.parse_args(argv)
 
 
-def main(argv=None) -> int:
-    args = parse_args(argv)
-    t_start = time.time()
+def _save_output(out_path: str, result: np.ndarray, quality: int) -> None:
+    """Save one result atomically; PNG lossless, JPEG 4:4:4."""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    ext = os.path.splitext(out_path)[1].lower()
+    fmt = "JPEG" if ext in (".jpg", ".jpeg") else "PNG"
+    tmp = f"{out_path}.tmp"
+    out_img = Image.fromarray(result, mode="RGB")
+    if fmt == "JPEG":
+        out_img.save(tmp, format=fmt, quality=int(quality), subsampling=0, optimize=True)
+    else:
+        out_img.save(tmp, format=fmt)
+    os.replace(tmp, out_path)
 
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise SystemExit("--device cuda requested but CUDA is not available")
 
-    src = load_image(args.image)
-    mask = load_mask(args.mask, src.size, allow_resize=args.allow_mask_resize)
-    mask = dilate_mask(mask, args.dilate)
-    # np.asarray() on a PIL image yields a read-only view; torch.from_numpy() warns about
-    # that, so take an explicit writable copy here.
+def _prepare_item(image_path: str, mask_path: str, dilate: int, allow_resize: bool):
+    src = load_image(image_path)
+    mask = load_mask(mask_path, src.size, allow_resize=allow_resize)
+    mask = dilate_mask(mask, dilate)
     image = np.array(src, dtype=np.uint8, copy=True)
     mask = np.array(mask, dtype=bool, copy=True)
+    return src, image, mask
 
-    full_limit = args.full_limit
-    if args.device == "cpu":
-        full_limit = min(full_limit, 1_200_000)  # CPU passes are slow; tile earlier
-    if args.force_tiled:
-        full_limit = 0
 
-    if args.device == "cuda":
-        torch.cuda.reset_peak_memory_stats()
-
-    model = LamaInpainter(args.checkpoint, args.device, pad_to=args.pad_to)
-    result, mode, stats = model.inpaint(
-        image, mask,
-        tile=args.tile, margin=args.margin, max_run=args.max_run, full_limit_px=full_limit,
-    )
-
-    peak_mb = None
-    if args.device == "cuda":
-        peak_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
-
-    out_img = Image.fromarray(result, mode="RGB")
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    # Re-encoding must not quietly degrade the training image: PNG stays
-    # lossless, JPEG is written at high quality with 4:4:4 chroma instead of
-    # PIL's default quality=75 / 4:2:0.
-    if os.path.splitext(args.out)[1].lower() in (".jpg", ".jpeg"):
-        out_img.save(args.out, quality=int(args.quality), subsampling=0, optimize=True)
-    else:
-        out_img.save(args.out)
-
+def _payload(args, image_path: str, mask_path: str, out_path: str, src, mask, mode, stats,
+             peak_mb, seconds, extra=None) -> dict:
     payload = {
-        "image": os.path.abspath(args.image),
-        "mask": os.path.abspath(args.mask),
-        "out": os.path.abspath(args.out),
+        "image": os.path.abspath(image_path),
+        "mask": os.path.abspath(mask_path),
+        "out": os.path.abspath(out_path),
         "width": int(src.size[0]),
         "height": int(src.size[1]),
         "device": args.device,
-        "seconds": round(time.time() - t_start, 3),
+        "seconds": round(seconds, 3),
         "mode": mode,
         "mask_pixels": int(mask.sum()),
         "mask_ratio": round(float(mask.mean()), 5),
@@ -381,7 +393,115 @@ def main(argv=None) -> int:
         "passes": stats.get("passes", 0),
         "downscaled_passes": stats.get("downscaled_passes", 0),
     }
-    print(json.dumps(payload))
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+def _full_limit(args) -> int:
+    full_limit = args.full_limit
+    if args.device == "cpu":
+        full_limit = min(full_limit, 1_200_000)  # CPU passes are slow; tile earlier
+    if args.force_tiled:
+        full_limit = 0
+    return full_limit
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    t_start = time.time()
+
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda requested but CUDA is not available")
+    if args.device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
+    model = LamaInpainter(
+        args.checkpoint, args.device, pad_to=args.pad_to, amp=not args.no_amp,
+    )
+    full_limit = _full_limit(args)
+
+    if args.batch_manifest:
+        with open(args.batch_manifest, "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read())
+        if isinstance(data, dict):
+            data = data.get("items") or []
+        items = [item if isinstance(item, dict) else {"image": item} for item in data]
+        total = len(items)
+        _log(f"batch: {total} images, model loaded once")
+        saves = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            prefetch = None
+            if items:
+                first = items[0]
+                prefetch = pool.submit(
+                    _prepare_item, first["image"], first["mask"], args.dilate, args.allow_mask_resize,
+                )
+            for index, item in enumerate(items, 1):
+                item_id = item.get("id", str(index))
+                try:
+                    src, image, mask = prefetch.result()
+                except Exception as exc:
+                    print(json.dumps({
+                        "id": item_id, "image": item.get("image", ""),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }), flush=True)
+                    _log(f"batch {index}/{total} prepare FAILED: {type(exc).__name__}: {exc}")
+                    if index < total:
+                        nxt = items[index]
+                        prefetch = pool.submit(
+                            _prepare_item, nxt["image"], nxt["mask"], args.dilate, args.allow_mask_resize,
+                        )
+                    continue
+                if index < total:
+                    nxt = items[index]
+                    prefetch = pool.submit(
+                        _prepare_item, nxt["image"], nxt["mask"], args.dilate, args.allow_mask_resize,
+                    )
+                try:
+                    item_t0 = time.time()
+                    result, mode, stats = model.inpaint(
+                        image, mask,
+                        tile=args.tile, margin=args.margin, max_run=args.max_run,
+                        full_limit_px=full_limit,
+                    )
+                    saves.append(pool.submit(_save_output, item["out"], result, args.quality))
+                    if len(saves) > 1:
+                        saves.pop(0).result()
+                    peak_mb = None
+                    if args.device == "cuda":
+                        peak_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+                    payload = _payload(
+                        args, item["image"], item["mask"], item["out"], src, mask,
+                        mode, stats, peak_mb, time.time() - item_t0, {"id": item_id},
+                    )
+                    print(json.dumps(payload), flush=True)
+                    _log(f"batch {index}/{total} {os.path.basename(item['image'])} mode={mode}")
+                except Exception as exc:
+                    print(json.dumps({
+                        "id": item_id, "image": item.get("image", ""),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }), flush=True)
+                    _log(f"batch {index}/{total} FAILED: {type(exc).__name__}: {exc}")
+                _progress(index, total, "inpaint")
+            for future in saves:
+                future.result()
+            _log(f"batch done in {time.time() - t_start:.2f}s")
+        return 0
+
+    if not args.image or not args.mask or not args.out:
+        raise SystemExit("--image, --mask and --out are required unless --batch-manifest is used")
+
+    src, image, mask = _prepare_item(args.image, args.mask, args.dilate, args.allow_mask_resize)
+    item_t0 = time.time()
+    result, mode, stats = model.inpaint(
+        image, mask,
+        tile=args.tile, margin=args.margin, max_run=args.max_run, full_limit_px=full_limit,
+    )
+    peak_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1) if args.device == "cuda" else None
+    _save_output(args.out, result, args.quality)
+    print(json.dumps(_payload(args, args.image, args.mask, args.out, src, mask, mode, stats,
+                              peak_mb, time.time() - item_t0)))
     return 0
 
 

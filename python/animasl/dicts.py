@@ -8,112 +8,414 @@ Sources already on disk:
   * danbooru_tags_classified.csv      114k tags with a two level Korean taxonomy (anima_lora)
   * danbooru_character_tags.csv       character tags with copyright
 
-A compact TSV cache is written next to each source so later runs load in ~0.3s
-instead of ~8s.
+The merged view is cached in SQLite next to tags.json (`tags.json.animasl.sqlite`).
+The cache is rebuilt automatically when any source file's mtime/size changes.  Small
+read-only commands use `query_many()` against the cache; wash still preloads the full
+dictionary because it needs global tag/children lookups for every caption.
 """
 
 from __future__ import annotations
 
 import csv
+import os
 import urllib.parse
 import json
+import sqlite3
 from pathlib import Path
 from typing import Iterable
 
 _CACHE: dict[str, "TagDict"] = {}
+_CACHE_SIG: str | None = None
+_CACHE_VERSION = 1
+
+
+class _Children(dict):
+    """`parent -> child names`, querying SQLite only when a subset miss needs it."""
+
+    def __init__(self, data: dict | None = None, db_path: Path | None = None) -> None:
+        super().__init__(data or {})
+        self._db_path = Path(db_path) if db_path else None
+
+    def get(self, key, default=None):
+        if key in self:
+            return super().get(key, default)
+        if self._db_path is None:
+            return default
+        con = sqlite3.connect(str(self._db_path))
+        try:
+            rows = {row[0] for row in con.execute(
+                "SELECT name FROM tags WHERE parent = ?", (key,))}
+        except sqlite3.Error:
+            return default
+        finally:
+            con.close()
+        self[key] = rows
+        return rows if rows else default
 
 
 class TagDict:
-    def __init__(self) -> None:
+    def __init__(self, db_path: Path | None = None, total: int | None = None) -> None:
         self.meta: dict[str, dict] = {}       # name -> {category, post_count, l1, l2, parent}
         self.alias_to_canonical: dict[str, str] = {}
         self.children: dict[str, set[str]] = {}
+        self._db_path = Path(db_path) if db_path else None
+        self._total = total
+
+    # -- SQLite-backed lazy lookups -------------------------------------
+    def _db_rows(self, names: Iterable[str]) -> dict[str, dict]:
+        wanted = [str(name) for name in names if name]
+        if not wanted or self._db_path is None:
+            return {}
+        out: dict[str, dict] = {}
+        con = sqlite3.connect(str(self._db_path))
+        try:
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for row in con.execute(
+                        f"SELECT name, category, post_count, l1, l2, parent FROM tags "
+                        f"WHERE name IN ({marks})", chunk):
+                    out[row[0]] = {
+                        "category": int(row[1] or 0),
+                        "post_count": int(row[2] or 0),
+                        "l1": row[3] or "",
+                        "l2": row[4] or "",
+                        "parent": row[5] or "",
+                    }
+        except sqlite3.Error:
+            return {}
+        finally:
+            con.close()
+        return out
+
+    def _db_aliases(self, names: Iterable[str]) -> dict[str, str]:
+        wanted = [str(name) for name in names if name]
+        if not wanted or self._db_path is None:
+            return {}
+        out: dict[str, str] = {}
+        con = sqlite3.connect(str(self._db_path))
+        try:
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                marks = ",".join("?" for _ in chunk)
+                for alt, canonical in con.execute(
+                        f"SELECT alt, canonical FROM aliases WHERE alt IN ({marks})", chunk):
+                    out[alt] = canonical
+        except sqlite3.Error:
+            return {}
+        finally:
+            con.close()
+        return out
+
+    def record(self, name: str) -> dict | None:
+        """A tag record, fetching a single miss from the SQLite cache when available."""
+        rec = self.meta.get(name)
+        if rec is not None:
+            return rec
+        rec = self._db_rows([name]).get(name)
+        if rec is not None:
+            self.meta[name] = rec
+        return rec
+
+    def query_many(self, names: Iterable[str]) -> dict[str, dict]:
+        """Batch lookup: `{name: record}` for names present in the dictionary."""
+        wanted: list[str] = []
+        seen: set[str] = set()
+        for name in names:
+            key = str(name)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            wanted.append(key)
+        missing = [name for name in wanted if name not in self.meta]
+        if missing:
+            self.meta.update(self._db_rows(missing))
+        return {name: self.meta[name] for name in wanted if name in self.meta}
+
+    def prefix(self, prefix: str) -> list[str]:
+        """Names whose first characters equal `prefix` (DB-backed when possible)."""
+        if self._db_path is not None:
+            con = sqlite3.connect(str(self._db_path))
+            try:
+                return [row[0] for row in con.execute(
+                    "SELECT name FROM tags WHERE substr(name, 1, ?) = ?", (len(prefix), prefix))]
+            except sqlite3.Error:
+                return []
+            finally:
+                con.close()
+        return [name for name in self.meta if name[:len(prefix)] == prefix]
+
+    def ending(self, suffix: str, min_posts: int = 0, limit: int = 400) -> list[str]:
+        """High-frequency names ending in `suffix`, highest post_count first."""
+        if self._db_path is not None:
+            con = sqlite3.connect(str(self._db_path))
+            try:
+                return [row[0] for row in con.execute(
+                    "SELECT name FROM tags WHERE substr(name, -?) = ? AND post_count > ? "
+                    "ORDER BY post_count DESC LIMIT ?",
+                    (len(suffix), suffix, int(min_posts), int(limit)))]
+            except sqlite3.Error:
+                return []
+            finally:
+                con.close()
+        rows = [(name, int(rec.get("post_count") or 0))
+                for name, rec in self.meta.items()
+                if name.endswith(suffix) and int(rec.get("post_count") or 0) > min_posts]
+        rows.sort(key=lambda item: -item[1])
+        return [name for name, _ in rows[:limit]]
 
     def __contains__(self, name: str) -> bool:
-        return name in self.meta
+        return self.record(name) is not None
 
     def posts(self, name: str) -> int:
-        rec = self.meta.get(name)
+        rec = self.record(name)
         return int(rec.get("post_count") or 0) if rec else 0
 
     def l1(self, name: str) -> str:
-        return (self.meta.get(name) or {}).get("l1", "")
+        return (self.record(name) or {}).get("l1", "")
 
     def parent(self, name: str) -> str:
-        return (self.meta.get(name) or {}).get("parent", "")
+        return (self.record(name) or {}).get("parent", "")
 
     def canonical(self, name: str) -> str | None:
-        return self.alias_to_canonical.get(name)
+        value = self.alias_to_canonical.get(name)
+        if value is not None or self._db_path is None:
+            return value
+        value = self._db_aliases([name]).get(name)
+        if value is not None:
+            self.alias_to_canonical[name] = value
+        return value
 
     def size(self) -> int:
-        return len(self.meta)
+        return self._total if self._total is not None else len(self.meta)
 
 
-def _compact_cache(src: Path) -> Path:
-    return src.with_suffix(src.suffix + ".animasl.tsv")
+def _configured(cfg, key: str) -> Path | None:
+    value = str(cfg.get(key) or "").strip()
+    return Path(value) if value else None
 
 
-def _load_compact(cache: Path) -> TagDict:
-    td = TagDict()
-    with open(cache, encoding="utf-8") as fh:
-        header = fh.readline().rstrip("\n").split("\t")
-        idx = {k: i for i, k in enumerate(header)}
-        for line in fh:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < len(header):
-                parts += [""] * (len(header) - len(parts))
-            name = parts[idx["name"]]
-            td.meta[name] = {
-                "category": int(parts[idx["category"]] or 0),
-                "post_count": int(parts[idx["post_count"]] or 0),
-                "l1": parts[idx["l1"]],
-                "l2": parts[idx["l2"]],
-                "parent": parts[idx["parent"]],
-            }
-    return td
+def _source_paths(cfg) -> dict[str, Path | None]:
+    return {
+        "tags": _configured(cfg, "tag_dict"),
+        "general": _configured(cfg, "danbooru_general"),
+        "aliases": _configured(cfg, "tag_aliases"),
+    }
 
 
-def _write_compact(cache: Path, td: TagDict) -> None:
-    with open(cache, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("name\tcategory\tpost_count\tl1\tl2\tparent\n")
-        for name, rec in td.meta.items():
-            fh.write("\t".join([
-                name, str(rec.get("category", 0)), str(rec.get("post_count", 0)),
-                rec.get("l1", ""), rec.get("l2", ""), rec.get("parent", ""),
-            ]) + "\n")
+def _cache_path(tags_json: Path) -> Path:
+    return tags_json.with_name(tags_json.name + ".animasl.sqlite")
 
 
-def load(cfg, rebuild: bool = False) -> TagDict:
-    """Merged dictionary: tags.json (existence/post_count) + general csv (parent/l1)."""
-    if "merged" in _CACHE and not rebuild:
-        return _CACHE["merged"]
-    td = TagDict()
+def _signature(paths: dict[str, Path | None]) -> str:
+    rows = []
+    for key, path in paths.items():
+        if path is None:
+            rows.append([key, None, None, None])
+            continue
+        try:
+            stat = path.stat()
+            rows.append([key, str(path), stat.st_mtime_ns, stat.st_size])
+        except OSError:
+            rows.append([key, str(path), None, None])
+    return json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
 
-    tags_json = Path(str(cfg.get("tag_dict") or ""))
-    # 坑：`Path("")` 就是 `Path(".")`，而 `Path(".").exists()` 恒真 ⇒ 没配 tag_dict 的机器
-    # 会走到 `_compact_cache(Path("."))` 抛 `ValueError: WindowsPath('.') has an empty name`。
-    if str(cfg.get("tag_dict") or "").strip() and tags_json.is_file():
-        cache = _compact_cache(tags_json)
-        if cache.exists() and not rebuild and cache.stat().st_mtime >= tags_json.stat().st_mtime:
-            td = _load_compact(cache)
-        else:
+
+def _db_is_current(cache: Path, signature: str) -> bool:
+    if not cache.is_file():
+        return False
+    try:
+        con = sqlite3.connect(str(cache))
+        try:
+            version = con.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
+            sources = con.execute("SELECT value FROM meta WHERE key = 'sources'").fetchone()
+        finally:
+            con.close()
+        return bool(version and sources and version[0] == str(_CACHE_VERSION)
+                    and sources[0] == signature)
+    except sqlite3.Error:
+        return False
+
+
+def _build_db(cache: Path, paths: dict[str, Path | None], signature: str) -> None:
+    tmp = cache.with_name(cache.name + ".part")
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    con = sqlite3.connect(str(tmp))
+    try:
+        con.execute("PRAGMA journal_mode=DELETE")
+        con.execute("PRAGMA synchronous=OFF")
+        con.execute(
+            "CREATE TABLE tags(name TEXT PRIMARY KEY, category INT, post_count INT, "
+            "l1 TEXT, l2 TEXT, parent TEXT)")
+        con.execute("CREATE TABLE aliases(alt TEXT PRIMARY KEY, canonical TEXT)")
+        con.execute("CREATE INDEX idx_tags_parent ON tags(parent)")
+        con.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+
+        tags_json = paths["tags"]
+        if tags_json is not None and tags_json.is_file():
             data = json.loads(tags_json.read_text(encoding="utf-8"))
+            rows = []
             for rec in data:
                 name = (rec.get("name") or "").strip()
                 if not name:
                     continue
-                td.meta[name] = {
-                    "category": int(rec.get("category") or 0),
-                    "post_count": int(rec.get("post_count") or 0),
-                    "l1": "", "l2": "", "parent": "",
-                }
+                rows.append((name, int(rec.get("category") or 0),
+                             int(rec.get("post_count") or 0), "", "", ""))
+                if len(rows) >= 5000:
+                    con.executemany("INSERT OR REPLACE INTO tags VALUES (?,?,?,?,?,?)", rows)
+                    rows.clear()
+            if rows:
+                con.executemany("INSERT OR REPLACE INTO tags VALUES (?,?,?,?,?,?)", rows)
+
+        general = paths["general"]
+        if general is not None and general.is_file():
+            with open(general, encoding="utf-8-sig", errors="replace", newline="") as fh:
+                for row in csv.DictReader(fh):
+                    name = (row.get("tag") or "").strip()
+                    if not name:
+                        continue
+                    parent = (row.get("parent_tag") or "").strip()
+                    pc = (row.get("post_count") or "").strip()
+                    post_count = int(pc) if pc.isdigit() else 0
+                    con.execute(
+                        "INSERT INTO tags(name, category, post_count, l1, l2, parent) "
+                        "VALUES (?, 0, ?, ?, ?, ?) "
+                        "ON CONFLICT(name) DO UPDATE SET "
+                        "l1 = excluded.l1, l2 = excluded.l2, "
+                        "parent = CASE WHEN excluded.parent <> '' THEN excluded.parent "
+                        "              ELSE tags.parent END, "
+                        "post_count = MAX(tags.post_count, excluded.post_count)",
+                        (name, post_count,
+                         (row.get("category_l1") or "").strip(),
+                         (row.get("category_l2") or "").strip(),
+                         parent))
+                    aliases = (row.get("other_names") or "").strip()
+                    if aliases:
+                        for alt in aliases.split(","):
+                            alt = alt.strip().replace(" ", "_")
+                            if alt and alt != name:
+                                con.execute(
+                                    "INSERT OR IGNORE INTO aliases(alt, canonical) VALUES (?, ?)",
+                                    (alt, name))
+
+        # 在线拉取过的别名表（`animasl synonyms`）优先级最高：它是 danbooru 的 in-house
+        # 别名，比 csv 的 other_names（多数是日文/中文同义写法，不是英文别名）准确得多。
+        extra = paths["aliases"]
+        if extra is not None and extra.is_file():
             try:
-                _write_compact(cache, td)
+                rows = json.loads(extra.read_text(encoding="utf-8"))
+                for alt, canon in rows.items():
+                    alt = (alt or "").strip().replace(" ", "_")
+                    canon = (canon or "").strip().replace(" ", "_")
+                    if alt and canon and alt != canon:
+                        con.execute("INSERT OR REPLACE INTO aliases(alt, canonical) VALUES (?, ?)",
+                                    (alt, canon))
             except Exception:
                 pass
 
-    gen = Path(str(cfg.get("danbooru_general") or ""))
-    if str(cfg.get("danbooru_general") or "").strip() and gen.is_file():
+        con.execute("INSERT INTO meta(key, value) VALUES ('version', ?)", (str(_CACHE_VERSION),))
+        con.execute("INSERT INTO meta(key, value) VALUES ('sources', ?)", (signature,))
+        con.commit()
+    finally:
+        con.close()
+    os.replace(tmp, cache)
+
+
+def _ensure_cache(cfg, rebuild: bool = False) -> Path | None:
+    paths = _source_paths(cfg)
+    tags_json = paths["tags"]
+    if tags_json is None or not tags_json.is_file():
+        return None
+    cache = _cache_path(tags_json)
+    signature = _signature(paths)
+    if not rebuild and _db_is_current(cache, signature):
+        return cache
+    try:
+        _build_db(cache, paths, signature)
+    except (OSError, sqlite3.Error):
+        return None
+    return cache
+
+
+def _load_db(cache: Path) -> TagDict:
+    td = TagDict(db_path=cache)
+    con = sqlite3.connect(str(cache))
+    try:
+        total = con.execute("SELECT COUNT(*) FROM tags").fetchone()
+        td._total = int(total[0] if total else 0)
+        for name, category, post_count, l1, l2, parent in con.execute(
+                "SELECT name, category, post_count, l1, l2, parent FROM tags"):
+            td.meta[name] = {
+                "category": int(category or 0),
+                "post_count": int(post_count or 0),
+                "l1": l1 or "",
+                "l2": l2 or "",
+                "parent": parent or "",
+            }
+            if parent:
+                td.children.setdefault(parent, set()).add(name)
+        for alt, canonical in con.execute("SELECT alt, canonical FROM aliases"):
+            td.alias_to_canonical[alt] = canonical
+    finally:
+        con.close()
+    return td
+
+
+def _load_subset(cache: Path, names: Iterable[str]) -> TagDict:
+    td = TagDict(db_path=cache)
+    con = sqlite3.connect(str(cache))
+    try:
+        total = con.execute("SELECT COUNT(*) FROM tags").fetchone()
+        td._total = int(total[0] if total else 0)
+    finally:
+        con.close()
+
+    wanted = {str(name) for name in names if name}
+    closure = set(wanted)
+    checked: set[str] = set()
+    for _ in range(8):
+        pending = sorted(closure - checked)
+        if not pending:
+            break
+        checked.update(pending)
+        aliases = td._db_aliases(pending)
+        if not aliases:
+            break
+        td.alias_to_canonical.update(aliases)
+        closure.update(aliases.values())
+
+    records = td._db_rows(closure)
+    td.meta.update(records)
+    for name, rec in records.items():
+        parent = rec.get("parent") or ""
+        if parent:
+            td.children.setdefault(parent, set()).add(name)
+    td.children = _Children(td.children, db_path=cache)
+    return td
+
+
+def _load_sources(cfg) -> TagDict:
+    td = TagDict()
+    paths = _source_paths(cfg)
+
+    tags_json = paths["tags"]
+    if tags_json is not None and tags_json.is_file():
+        data = json.loads(tags_json.read_text(encoding="utf-8"))
+        for rec in data:
+            name = (rec.get("name") or "").strip()
+            if not name:
+                continue
+            td.meta[name] = {
+                "category": int(rec.get("category") or 0),
+                "post_count": int(rec.get("post_count") or 0),
+                "l1": "", "l2": "", "parent": "",
+            }
+
+    gen = paths["general"]
+    if gen is not None and gen.is_file():
         with open(gen, encoding="utf-8-sig", errors="replace", newline="") as fh:
             for row in csv.DictReader(fh):
                 name = (row.get("tag") or "").strip()
@@ -137,22 +439,55 @@ def load(cfg, rebuild: bool = False) -> TagDict:
                         if alt and alt not in td.alias_to_canonical:
                             td.alias_to_canonical[alt] = name
 
-    # 在线拉取过的别名表（`animasl synonyms`）优先级最高：它是 danbooru 的 in-house
-    # 别名，比 csv 的 other_names（多数是日文/中文同义写法，不是英文别名）准确得多。
-    extra = Path(str(cfg.get("tag_aliases") or ""))
-    if extra.exists():
+    extra = paths["aliases"]
+    if extra is not None and extra.is_file():
         try:
             rows = json.loads(extra.read_text(encoding="utf-8"))
             for alt, canon in rows.items():
-                alt = alt.strip().replace(" ", "_")
+                alt = (alt or "").strip().replace(" ", "_")
                 canon = (canon or "").strip().replace(" ", "_")
                 if alt and canon and alt != canon:
                     td.alias_to_canonical[alt] = canon
         except Exception:
             pass
 
-    _CACHE["merged"] = td
     return td
+
+
+def load(cfg, rebuild: bool = False, names: Iterable[str] | None = None) -> TagDict:
+    """Merged dictionary: tags.json + general csv + aliases.
+
+    `names` is an optional subset for cheap lookups; otherwise the full dictionary is
+    preloaded for wash/verify/status paths that need to scan every tag.
+    """
+    global _CACHE_SIG
+    paths = _source_paths(cfg)
+    signature = _signature(paths)
+
+    if names is not None:
+        cache = _ensure_cache(cfg, rebuild)
+        if cache is not None:
+            return _load_subset(cache, names)
+        return _load_sources(cfg)
+
+    if not rebuild and _CACHE.get("merged") is not None and _CACHE_SIG == signature:
+        return _CACHE["merged"]
+
+    cache = _ensure_cache(cfg, rebuild)
+    td = _load_db(cache) if cache is not None else _load_sources(cfg)
+    _CACHE["merged"] = td
+    _CACHE_SIG = signature
+    return td
+
+
+def load_query(cfg, names: Iterable[str], rebuild: bool = False) -> TagDict:
+    """Load only the records/aliases needed by dict-check / fix-caption style commands."""
+    return load(cfg, rebuild=rebuild, names=names)
+
+
+def query_many(cfg, names: Iterable[str], rebuild: bool = False) -> dict[str, dict]:
+    """Module-level batch lookup: `{name: record}` for names present in the dictionary."""
+    return load_query(cfg, names, rebuild=rebuild).query_many(names)
 
 
 def alias_chain(td: TagDict, name: str, limit: int = 8) -> str:
@@ -177,12 +512,12 @@ def resolve(td: TagDict, name: str) -> tuple[str, str]:
             "deprecated" 词典里有但 post_count=0（bangs / cap / star 这类）
             "missing"   词典里没有，也没别名可走
     """
-    if name in td.meta and td.posts(name) > 0:
+    if name in td and td.posts(name) > 0:
         return name, "exact"
     canon = alias_chain(td, name)
-    if canon != name and canon in td.meta and td.posts(canon) > 0:
+    if canon != name and canon in td and td.posts(canon) > 0:
         return canon, "alias"
-    if name in td.meta:
+    if name in td:
         return name, "deprecated"
     return name, "missing"
 

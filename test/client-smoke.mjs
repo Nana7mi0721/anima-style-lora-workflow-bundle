@@ -154,6 +154,7 @@ const RESPONSES = {
         'screen.min_short_side': 512,
         'wash.min_tags': 20,
         'wash.category_drop': [1, 3, 5],
+        danbooru_api_key: { __masked: true, hint: '****-key', length: 12 },
       },
     },
   },
@@ -225,7 +226,7 @@ mod.apply(ctx)
 check('注册了 settings.section', registrations.some((item) => item.name === 'settings.section'))
 const entry = registrations.find((item) => item.name === 'settings.section')
 check('槽位 id/order/label 齐备', Boolean(entry && entry.definition.id === 'anima-style-lora' && entry.definition.order === 100 && typeof entry.definition.label() === 'string'))
-check('注册了样式与字典两个 effect', effects.length >= 2, `${effects.length}`)
+check('注册了字典 effect（样式随组件树渲染）', effects.length >= 1, `${effects.length}`)
 for (const effect of effects) effect.fn()
 
 console.log('[client-smoke] 渲染设置页')
@@ -242,6 +243,8 @@ while (allText(view).includes('正在读取配置') && guard < 20) {
 check('首个请求是 read', calls.length > 0 && calls[0].method === 'read', JSON.stringify(calls[0] || null))
 check('渲染出分组卡', byClass(view, 'asl-group').length >= 6, `${byClass(view, 'asl-group').length}`)
 check('渲染出输入框', byClass(view, 'asl-input').length >= 10, `${byClass(view, 'asl-input').length}`)
+const styleNode = collect(view, (item) => item.type === 'style')[0]
+check('样式随组件树渲染（Shadow DOM 下也可用）', Boolean(styleNode) && allText(styleNode).includes('.asl-section'))
 check('渲染出只读行（home / runtime）', allText(view).includes('E:/LoRA_Train/.animasl'))
 check('路径探查请求发出', calls.some((call) => call.method === 'probe'))
 check('标出存在的词典', allText(view).includes('存在'))
@@ -296,6 +299,7 @@ const keyRow = findRow(view, 'danbooru_api_key')
 check('渲染出凭据分组（danbooru_api_key 行）', Boolean(keyRow), keyRow ? '' : '未渲染出该行')
 const keyInput = collect(keyRow, (item) => item.type === 'input')[0]
 check('密钥默认是密码框', Boolean(keyInput) && keyInput.props.type === 'password', JSON.stringify(keyInput && keyInput.props.type))
+check('密钥回显脱敏占位而不是明文', keyInput?.props?.value === '****-key', JSON.stringify(keyInput && keyInput.props.value))
 const eye = collect(keyRow, (item) => item.type === 'button' && String(item.props.className).includes('asl-eye'))[0]
 check('有显示/隐藏开关', Boolean(eye))
 eye.props.onClick()

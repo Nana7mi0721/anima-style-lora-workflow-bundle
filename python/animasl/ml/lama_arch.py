@@ -67,23 +67,30 @@ class FourierUnit(nn.Module):
         self.fft_norm = fft_norm
 
     def forward(self, x):
-        batch = x.shape[0]
-        r_size = x.size()
-        fft_dim = (-2, -1)
-        ffted = torch.fft.rfftn(x, dim=fft_dim, norm=self.fft_norm)
-        ffted = torch.stack((ffted.real, ffted.imag), dim=-1)
-        ffted = ffted.permute(0, 1, 4, 2, 3).contiguous()  # (b, c, 2, h, w)
-        ffted = ffted.view((batch, -1) + ffted.size()[3:])  # (b, c*2, h, w)
+        # cuFFT does not support fp16/bf16, and torch.fft also rejects
+        # complex-half inputs.  Run the whole spectral unit in fp32 even when
+        # the surrounding conv stack is under autocast, then restore the
+        # input dtype so the mixed-precision graph stays consistent.
+        dtype = x.dtype
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            batch = x.shape[0]
+            r_size = x.size()
+            fft_dim = (-2, -1)
+            ffted = torch.fft.rfftn(x, dim=fft_dim, norm=self.fft_norm)
+            ffted = torch.stack((ffted.real, ffted.imag), dim=-1)
+            ffted = ffted.permute(0, 1, 4, 2, 3).contiguous()  # (b, c, 2, h, w)
+            ffted = ffted.view((batch, -1) + ffted.size()[3:])  # (b, c*2, h, w)
 
-        ffted = self.conv_layer(ffted)
-        ffted = self.relu(self.bn(ffted))
+            ffted = self.conv_layer(ffted)
+            ffted = self.relu(self.bn(ffted))
 
-        ffted = ffted.view((batch, -1, 2) + ffted.size()[2:]).permute(
-            0, 1, 3, 4, 2
-        ).contiguous()  # (b, c, h, w, 2)
-        ffted = torch.view_as_complex(ffted)
-        output = torch.fft.irfftn(ffted, s=r_size[2:], dim=fft_dim, norm=self.fft_norm)
-        return output
+            ffted = ffted.view((batch, -1, 2) + ffted.size()[2:]).permute(
+                0, 1, 3, 4, 2
+            ).contiguous()  # (b, c, h, w, 2)
+            ffted = torch.view_as_complex(ffted)
+            output = torch.fft.irfftn(ffted, s=r_size[2:], dim=fft_dim, norm=self.fft_norm)
+        return output.to(dtype)
 
 
 class SpectralTransform(nn.Module):

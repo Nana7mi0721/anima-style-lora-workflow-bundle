@@ -88,6 +88,10 @@ apply(ctx, { home, animaLoraDir: path.join(home, 'anima_lora') })
 const EXPECTED = ['anima_status', 'anima_stage', 'anima_job', 'anima_doctor']
 check(defs.size === EXPECTED.length, `registered ${defs.size} tools (expect ${EXPECTED.length})`)
 for (const tool of EXPECTED) check(defs.has(tool), `tool ${tool} present`)
+// WO-08：后台任务要能续取进度，也要能取消
+check(defs.get('anima_job').parameters.cancel?.type === 'boolean', 'anima_job accepts cancel')
+check(defs.get('anima_job').output.schema.properties.progress?.type === 'object',
+  'anima_job output schema declares progress')
 check(
   logs.some((line) => line.includes('registered 4 tools')),
   `apply logged the tool registration: ${logs.join(' | ') || '(none)'}`,

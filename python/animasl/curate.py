@@ -11,15 +11,20 @@ from __future__ import annotations
 import csv
 import fnmatch
 import hashlib
+import io
 import json
 import math
 import os
 import shutil
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import config, net, state
+from .imgcache import ImageCache
+from .progress import emit as progress_emit
 
 IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
 ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz"}
@@ -329,19 +334,42 @@ def cmd_import(ds, src: str, unpack: bool = True, move: bool = False,
 # --------------------------------------------------------------------------
 # dedup
 # --------------------------------------------------------------------------
-def _fingerprint(path: Path, size: int = 32, hash_size: int = 8):
+def _worker_count() -> int:
+    return max(1, min(8, os.cpu_count() or 4))
+
+
+def _stream_md5(path: Path, chunk_size: int = 1 << 20) -> str:
+    """MD5 of a file read in 1 MB chunks (never load a whole image into RAM)."""
+    digest = hashlib.md5()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fingerprint(path: Path, size: int = 32, hash_size: int = 8, full: bool = False):
     """One decode -> (pHash, 64x64 grayscale uint8, aspect ratio).
 
     Decoding each image once and keeping a tiny grayscale copy lets the dedup
     pass do *pairwise* SSIM cheaply instead of trusting a transitive pHash
-    clustering.
+    clustering.  ``full=True`` additionally returns ``(width, height)`` so the
+    same job can populate the feature cache.
+
+    For the default 32x32 hash we resize once to 256x256 and downsample from
+    that.  Families uses the identical sequence, which keeps cache rows shared
+    by dedup and families bit-for-bit consistent.
     """
     try:
         with Image.open(path) as im:
             im = ImageOps.exif_transpose(im).convert("L")
-            aspect = im.width / max(1, im.height)
-            small = np.asarray(im.resize((64, 64), Image.LANCZOS), dtype=np.uint8)
-            arr = np.asarray(im.resize((size, size), Image.LANCZOS), dtype=np.float32)
+            width, height = im.width, im.height
+            aspect = width / max(1, height)
+            mid = im.resize((256, 256), Image.BILINEAR) if size == 32 else im
+            small = np.asarray(mid.resize((64, 64), Image.LANCZOS), dtype=np.uint8)
+            arr = np.asarray(mid.resize((size, size), Image.LANCZOS), dtype=np.float32)
     except Exception:
         return None
     n = size
@@ -355,6 +383,8 @@ def _fingerprint(path: Path, size: int = 32, hash_size: int = 8):
     out = 0
     for b in bits:
         out = (out << 1) | int(b)
+    if full:
+        return out, small, aspect, width, height
     return out, small, aspect
 
 
@@ -366,6 +396,55 @@ def _phash(path: Path, size: int = 32, hash_size: int = 8) -> int | None:
 
 def _hamming(a: int, b: int) -> int:
     return bin(a ^ b).count("1")
+
+
+def _make_popcount16() -> np.ndarray:
+    return np.array([bin(i).count("1") for i in range(1 << 16)], dtype=np.uint8)
+
+
+_POPCOUNT16 = _make_popcount16()
+_PHASH_MASK = np.uint64((1 << 64) - 1)
+
+
+def _popcount64(values: np.ndarray) -> np.ndarray:
+    """Byte-popcount of an uint64 array via a 16-bit lookup table."""
+    return (_POPCOUNT16[values & np.uint64(0xFFFF)]
+            + _POPCOUNT16[(values >> np.uint64(16)) & np.uint64(0xFFFF)]
+            + _POPCOUNT16[(values >> np.uint64(32)) & np.uint64(0xFFFF)]
+            + _POPCOUNT16[(values >> np.uint64(48)) & np.uint64(0xFFFF)])
+
+
+def _phash_candidates(hashes: list[int], aspects: list[float],
+                      phash_distance: int, aspect_tolerance: float,
+                      block: int = 256) -> list[tuple[int, int, int]]:
+    """All (i, j, distance) pairs a pHash scan would compare, in loop order.
+
+    Equivalent to the old double loop but uses NumPy XOR + popcount instead of
+    Python-level Hamming for N*N/2 pairs.  Returns pairs in ``i`` then ``j``
+    order so the report stays deterministic.
+    """
+    n = len(hashes)
+    if n < 2:
+        return []
+    phash = np.asarray([int(h) & int(_PHASH_MASK) for h in hashes], dtype=np.uint64)
+    asp = np.asarray(aspects, dtype=np.float64)
+    cols = np.arange(n, dtype=np.int64)[None, :]
+    out: list[tuple[int, int, int]] = []
+    for start in range(0, n, max(1, block)):
+        stop = min(start + max(1, block), n)
+        rows = np.arange(start, stop, dtype=np.int64)[:, None]
+        dist = _popcount64(phash[start:stop, None] ^ phash[None, :])
+        ai = asp[start:stop, None]
+        aj = asp[None, :]
+        ok = (np.abs(ai - aj) <= aspect_tolerance * np.maximum(ai, aj))
+        ok &= dist <= phash_distance
+        ok &= cols > rows
+        if not ok.any():
+            continue
+        rr, cc = np.nonzero(ok)
+        for r, c in zip(rr.tolist(), cc.tolist()):
+            out.append((start + int(r), int(c), int(dist[r, c])))
+    return out
 
 
 def _ssim_arr(a: np.ndarray, b: np.ndarray) -> float:
@@ -389,6 +468,101 @@ def _ssim(path_a: Path, path_b: Path, size: int = 64) -> float:
         return _ssim_arr(load(path_a), load(path_b))
     except Exception:
         return 1.0
+
+
+def _fingerprint_full(path: Path):
+    try:
+        return _fingerprint(path, full=True)
+    except TypeError:                 # a test/downstream stub with the old 3-tuple API
+        fp = _fingerprint(path)
+        if fp is None:
+            return None
+        phash, small, aspect = fp[:3]
+        return phash, small, aspect, None, None
+
+
+def _dedup_features(ds, files: list[Path]):
+    """MD5 + fingerprint for *files*, reusing unchanged cache rows.
+
+    Returns ``(by_md5, fps)``.  All parallel maps preserve input order, so
+    report groups stay deterministic regardless of thread scheduling.
+    """
+    cache = ImageCache(ds)
+    try:
+        records = cache.many(files)
+        md5_by_path: dict[Path, str] = {}
+        missing_md5: list[Path] = []
+        for path in files:
+            rec = records.get(path)
+            if rec and rec.get("md5"):
+                md5_by_path[path] = rec["md5"]
+            else:
+                missing_md5.append(path)
+        if missing_md5:
+            with ThreadPoolExecutor(max_workers=_worker_count()) as pool:
+                digests = []
+                cached = len(files) - len(missing_md5)
+                if cached:
+                    progress_emit(cached, len(files), "md5")
+                for index, digest in enumerate(pool.map(_stream_md5, missing_md5), 1):
+                    digests.append(digest)
+                    if index % 20 == 0 or index == len(missing_md5):
+                        progress_emit(cached + index, len(files), "md5")
+            for path, digest in zip(missing_md5, digests):
+                md5_by_path[path] = digest
+            cache.set_many((path, {"md5": digest})
+                           for path, digest in zip(missing_md5, digests))
+            print(f"  md5 {len(files)}/{len(files)}"
+                  f"（缓存命中 {len(files) - len(missing_md5)} 张）")
+
+        by_md5: dict[str, list[Path]] = {}
+        for path in files:
+            by_md5.setdefault(md5_by_path[path], []).append(path)
+        winners = [v[0] for v in by_md5.values()]
+
+        fp_records = cache.many(winners)
+        fps: dict[Path, tuple] = {}
+        need_decode: list[Path] = []
+        for path in winners:
+            rec = fp_records.get(path)
+            small = rec.get("small_64x64_bytes") if rec else None
+            if (rec and rec.get("phash") is not None and small
+                    and len(small) == 64 * 64 and rec.get("width") and rec.get("height")):
+                small_arr = np.frombuffer(small, dtype=np.uint8).reshape(64, 64).copy()
+                width, height = int(rec["width"]), int(rec["height"])
+                fps[path] = (int(rec["phash"]), small_arr,
+                             width / max(1, height))
+            else:
+                need_decode.append(path)
+        if need_decode:
+            with ThreadPoolExecutor(max_workers=_worker_count()) as pool:
+                results = []
+                cached = len(winners) - len(need_decode)
+                if cached:
+                    progress_emit(cached, len(winners), "fingerprint")
+                for index, result in enumerate(pool.map(_fingerprint_full, need_decode), 1):
+                    results.append(result)
+                    if index % 20 == 0 or index == len(need_decode):
+                        progress_emit(cached + index, len(winners), "fingerprint")
+            writes = []
+            for path, result in zip(need_decode, results):
+                if result is None:
+                    continue
+                phash, small, aspect = result[:3]
+                width = result[3] if len(result) > 3 else None
+                height = result[4] if len(result) > 4 else None
+                fps[path] = (phash, small, aspect)
+                if width and height:
+                    writes.append((path, {
+                        "width": int(width), "height": int(height),
+                        "phash": int(phash), "small_64x64_bytes": small.tobytes(),
+                    }))
+            cache.set_many(writes)
+            print(f"  fingerprint {len(winners)}/{len(winners)}"
+                  f"（缓存命中 {len(winners) - len(need_decode)} 张）")
+        return by_md5, fps
+    finally:
+        cache.close()
 
 
 def cmd_dedup(ds, phash_distance: int = 4, ssim_threshold: float = 0.995,
@@ -420,25 +594,10 @@ def cmd_dedup(ds, phash_distance: int = 4, ssim_threshold: float = 0.995,
           f"SSIM≥{ssim_threshold} 判同一张（{ssim_review}~{ssim_threshold} 只报告）")
     meta = load_meta(ds)
 
-    # 1) exact duplicates by md5 of the file content
-    by_md5: dict[str, list[Path]] = {}
-    for i, f in enumerate(files, 1):
-        h = hashlib.md5(f.read_bytes()).hexdigest()
-        by_md5.setdefault(h, []).append(f)
-        if i % 200 == 0:
-            print(f"  md5 {i}/{len(files)}")
-
+    # 1) exact duplicates by streamed md5 (cache-aware, parallel hashing)
+    # 2) one decode per winner -> phash + 64x64 grayscale + aspect (cache-aware)
+    by_md5, fps = _dedup_features(ds, files)
     exact_groups = [v for v in by_md5.values() if len(v) > 1]
-    winners = [v[0] for v in by_md5.values()]
-
-    # 2) one decode per winner -> phash + 64x64 grayscale + aspect
-    fps: dict[Path, tuple] = {}
-    for i, f in enumerate(winners, 1):
-        fp = _fingerprint(f)
-        if fp is not None:
-            fps[f] = fp
-        if i % 100 == 0:
-            print(f"  fingerprint {i}/{len(winners)}")
 
     keys = list(fps)
     parent = {k: k for k in keys}
@@ -455,32 +614,28 @@ def cmd_dedup(ds, phash_distance: int = 4, ssim_threshold: float = 0.995,
             parent[rb] = ra
 
     similar: list[dict] = []
-    pairs = 0
-    for i in range(len(keys)):
-        pa = keys[i]
-        ha, sa, aa = fps[pa]
-        for j in range(i + 1, len(keys)):
-            pb = keys[j]
-            hb, sb, ab = fps[pb]
-            if abs(aa - ab) > aspect_tolerance * max(aa, ab):
-                continue
-            dist = _hamming(ha, hb)
-            if dist > phash_distance:
-                continue
-            pairs += 1
-            score = _ssim_arr(sa, sb)
-            if score >= ssim_threshold:
-                union(pa, pb)
-            elif score >= ssim_review:
-                similar.append({
-                    "group": "", "kind": "similar", "decision": "review",
-                    "keep": max(pa, pb, key=lambda p: p.stat().st_size).name,
-                    "file": min(pa, pb, key=lambda p: p.stat().st_size).name,
-                    "size": min(pa.stat().st_size, pb.stat().st_size),
-                    "kept_size": max(pa.stat().st_size, pb.stat().st_size),
-                    "ssim": f"{score:.4f}", "phash_distance": dist,
-                    "post_id": meta.get(pa.name, {}).get("post_id", ""),
-                })
+    candidates = _phash_candidates([fps[k][0] for k in keys],
+                                   [fps[k][2] for k in keys],
+                                   phash_distance, aspect_tolerance)
+    pairs = len(candidates)
+    sizes = {p: p.stat().st_size for p in keys}
+    for done, (i, j, dist) in enumerate(candidates, 1):
+        pa, pb = keys[i], keys[j]
+        score = _ssim_arr(fps[pa][1], fps[pb][1])
+        if score >= ssim_threshold:
+            union(pa, pb)
+        elif score >= ssim_review:
+            keep = pa if sizes[pa] >= sizes[pb] else pb
+            drop = pa if sizes[pa] <= sizes[pb] else pb
+            similar.append({
+                "group": "", "kind": "similar", "decision": "review",
+                "keep": keep.name, "file": drop.name,
+                "size": sizes[drop], "kept_size": sizes[keep],
+                "ssim": f"{score:.4f}", "phash_distance": dist,
+                "post_id": meta.get(pa.name, {}).get("post_id", ""),
+            })
+        if done % 25 == 0 or done == pairs:
+            progress_emit(done, pairs, "compare")
 
     groups: dict[Path, list[Path]] = {}
     for k in keys:
@@ -625,7 +780,7 @@ def cmd_screen(ds, rules: dict | None = None, apply: bool = False,
     drops: list[tuple[Path, str]] = []
     review: list[dict] = []
 
-    for f in files:
+    for index, f in enumerate(files, 1):
         m = meta.get(f.name, {})
         info = probe_image(f)
         w = int(m.get("width") or info["width"] or 0)
@@ -664,6 +819,8 @@ def cmd_screen(ds, rules: dict | None = None, apply: bool = False,
                           {"post_id": m.get("post_id", ""), "source": m.get("source", ""),
                            "rule": "|".join(reasons), "detail": f"{w}x{h} {size}B {date}",
                            "decided_by": "rule"}))
+        if index % 10 == 0 or index == len(files):
+            progress_emit(index, len(files), "screen")
 
     write_csv(ds.pipe_dir / "screen_report.csv", rows)
     write_csv(ds.pipe_dir / "review_queue.csv", review)
@@ -727,6 +884,38 @@ def _match_name(name: str, tokens: list[str]) -> bool:
     return False
 
 
+def _thumb_job(job: tuple) -> tuple[int, str | None]:
+    """Decode one image, probe JPEG quality in RAM, then write the output once."""
+    src, out, max_side, max_bytes = job
+    tmp = None
+    try:
+        with Image.open(src) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((max_side, max_side), Image.LANCZOS)
+            quality = 88
+            while True:
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=quality, optimize=True)
+                data = buf.getvalue()
+                if len(data) <= max_bytes or quality <= 45:
+                    break
+                quality -= 8
+        tmp = out.with_name(
+            f".{out.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+        )
+        tmp.write_bytes(data)
+        os.replace(tmp, out)
+        tmp = None
+        return len(data), None
+    except Exception as exc:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+        return 0, str(exc)
+
+
 def cmd_thumbs(ds, max_side: int = 1536, max_bytes: int = 2_000_000,
                include_images: bool = False, prune: bool = False,
                force: bool = False, work_set=None, names="") -> dict:
@@ -763,6 +952,7 @@ def cmd_thumbs(ds, max_side: int = 1536, max_bytes: int = 2_000_000,
     written = 0
     skipped = 0
     total = 0
+    jobs: list[tuple] = []
     for f in files:
         out = ds.thumbs_dir / (f.stem + ".jpg")
         if out.exists() and not force:
@@ -775,20 +965,21 @@ def cmd_thumbs(ds, max_side: int = 1536, max_bytes: int = 2_000_000,
                     continue
             except Exception:
                 pass
-        try:
-            with Image.open(f) as im:
-                im = ImageOps.exif_transpose(im).convert("RGB")
-                im.thumbnail((max_side, max_side), Image.LANCZOS)
-                quality = 88
-                while True:
-                    im.save(out, "JPEG", quality=quality, optimize=True)
-                    if out.stat().st_size <= max_bytes or quality <= 45:
-                        break
-                    quality -= 8
-            written += 1
-            total += out.stat().st_size
-        except Exception as exc:
-            print(f"  ! thumb failed {f.name}: {exc}")
+        jobs.append((f, out, max_side, max_bytes))
+    if jobs:
+        with ThreadPoolExecutor(max_workers=_worker_count()) as pool:
+            results: list = [None] * len(jobs)
+            futures = {pool.submit(_thumb_job, job): index for index, job in enumerate(jobs)}
+            for done, future in enumerate(as_completed(futures), 1):
+                results[futures[future]] = future.result()
+                if done % 10 == 0 or done == len(jobs):
+                    progress_emit(done, len(jobs), "thumbs")
+        for (f, _out, _side, _bytes), (size, error) in zip(jobs, results):
+            if error:
+                print(f"  ! thumb failed {f.name}: {error}")
+            else:
+                written += 1
+                total += size
 
     pruned = 0
     if prune:

@@ -93,6 +93,52 @@ check('同组其它键保留', afterUnset?.screen?.min_short_side === 640, JSON.
 const afterUnsetAgain = await post('write', { set: {}, unset: ['screen.min_short_side'] })
 check('清空后中间对象被剪掉', afterUnsetAgain.body?.ok === true && JSON.stringify(JSON.parse(readFileSync(configFile, 'utf8'))) === '{}', readFileSync(configFile, 'utf8').trim())
 
+console.log('[settings-route] 凭据脱敏')
+const secretWrite = await post('write', {
+  set: { danbooru_api_key: 'secret-key-1234', exhentai_pass_hash: 'hash-9876' },
+  unset: [],
+})
+check('凭据可以正常写入', secretWrite.body?.ok === true && secretWrite.body?.value?.applied?.length === 2, JSON.stringify(secretWrite.body))
+const secretRead = await post('read', {})
+const secretRuntime = secretRead.body?.value?.layers?.runtime || {}
+const secretMerged = secretRead.body?.value?.layers?.merged || {}
+check(
+  'read 的 runtime 层不回明文密钥',
+  secretRuntime?.danbooru_api_key?.__masked === true && secretRuntime?.danbooru_api_key?.hint === '****1234',
+  JSON.stringify(secretRuntime?.danbooru_api_key),
+)
+check(
+  'read 的 merged 层同样脱敏',
+  secretMerged?.danbooru_api_key?.__masked === true && secretMerged?.exhentai_pass_hash?.hint === '****9876',
+  JSON.stringify(secretMerged?.danbooru_api_key),
+)
+check('顶层 runtime 回显也脱敏', secretRead.body?.value?.runtime?.danbooru_api_key?.__masked === true, JSON.stringify(secretRead.body?.value?.runtime))
+check('整个 read 响应不含明文密钥', !JSON.stringify(secretRead.body).includes('secret-key-1234') && !JSON.stringify(secretRead.body).includes('hash-9876'))
+
+const otherWrite = await post('write', { set: { 'screen.min_short_side': 700 }, unset: [] })
+check('改其它字段仍成功', otherWrite.body?.ok === true, JSON.stringify(otherWrite.body))
+const preserved = JSON.parse(readFileSync(configFile, 'utf8'))
+check('未修改密钥时原值不被覆盖', preserved?.danbooru_api_key === 'secret-key-1234' && preserved?.exhentai_pass_hash === 'hash-9876', JSON.stringify(preserved))
+
+const echoWrite = await post('write', {
+  set: { danbooru_api_key: { __masked: true, hint: '****1234' }, 'wash.max_tags': 50 },
+  unset: [],
+})
+check(
+  '脱敏占位原样回传时被拒绝写入',
+  echoWrite.body?.ok === true && JSON.stringify(echoWrite.body?.value?.refused) === JSON.stringify(['danbooru_api_key']),
+  JSON.stringify(echoWrite.body?.value),
+)
+const afterEcho = JSON.parse(readFileSync(configFile, 'utf8'))
+check('拒绝占位后原密钥仍在', afterEcho?.danbooru_api_key === 'secret-key-1234', JSON.stringify(afterEcho))
+check('同一次写入的其它键照常生效', afterEcho?.wash?.max_tags === 50, JSON.stringify(afterEcho))
+
+await post('write', {
+  set: {},
+  unset: ['danbooru_api_key', 'exhentai_pass_hash', 'screen.min_short_side', 'wash.max_tags'],
+})
+check('凭据清理后配置文件回到空对象', JSON.stringify(JSON.parse(readFileSync(configFile, 'utf8'))) === '{}', readFileSync(configFile, 'utf8').trim())
+
 console.log('[settings-route] 只读键')
 const refused = await post('write', { set: { home: 'E:/elsewhere' }, unset: [] })
 check('只读键被拒', refused.body?.ok === false && refused.body?.error?.code === 'read-only-key', JSON.stringify(refused.body))
@@ -181,6 +227,7 @@ if (WITH_DOCTOR) {
   const doctor = await post('doctor', {})
   check('doctor 返回 0', doctor.body?.value?.exitCode === 0, JSON.stringify(doctor.body)?.slice(0, 400))
   check('doctor 输出含关键项', /trainer|koharu|tag dict/.test(doctor.body?.value?.output || ''), (doctor.body?.value?.output || '').slice(0, 200))
+  check('doctor 输出含外部 Skill 检查', /外部 Skill/.test(doctor.body?.value?.output || ''), (doctor.body?.value?.output || '').slice(0, 200))
 } else {
   console.log('[settings-route] 跳过 doctor（加 --doctor 才跑）')
 }
