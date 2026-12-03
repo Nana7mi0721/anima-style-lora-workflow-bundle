@@ -11,7 +11,7 @@
  *   node --import ./test/stub/register.mjs test/params.mjs
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +25,14 @@ function check(ok, message) {
   if (!ok) errors.push(message)
   console.log(`${ok ? 'ok  ' : 'fail'}  ${message}`)
 }
+
+// 版本号只写一处是不够的：package.json / animasl.__version__ 漂移会让 doctor
+// 报出旧版本号（曾经 0.1.3 的包自报 0.1.2）。
+const pkgVersion = JSON.parse(readFileSync(join(bundleRoot, 'package.json'), 'utf8')).version
+const pyVersion = /^__version__ = "([^"]+)"/m.exec(
+  readFileSync(join(bundleRoot, 'python', 'animasl', '__init__.py'), 'utf8'),
+)?.[1]
+check(pkgVersion === pyVersion, `package.json 与 animasl.__version__ 一致（${pkgVersion} vs ${pyVersion}）`)
 
 // ---- 1. 该报错的组合 --------------------------------------------------------
 
