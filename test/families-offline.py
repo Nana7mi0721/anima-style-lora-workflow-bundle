@@ -135,6 +135,7 @@ def guard_case() -> None:
     print("\n[局部差闸门]")
     root = HOME_ROOT if (HOME_ROOT / "datasets").is_dir() else Path(tempfile.mkdtemp(
         prefix="_famhome_"))
+    (root / "datasets").mkdir(parents=True, exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix="_famguard_", dir=root / "datasets"))
     ds = config.Config.load(home=str(root)).dataset(base.name)
     try:
@@ -181,6 +182,7 @@ def signature_case() -> None:
     print("\n[签名：等价 / 缓存]")
     root = HOME_ROOT if (HOME_ROOT / "datasets").is_dir() else Path(tempfile.mkdtemp(
         prefix="_famhome_"))
+    (root / "datasets").mkdir(parents=True, exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix="_famsig_", dir=root / "datasets"))
     ds = config.Config.load(home=str(root)).dataset(base.name)
     try:

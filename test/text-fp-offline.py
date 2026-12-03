@@ -71,6 +71,18 @@ check(textdet._false_positive_reason(image, mask) == "suspected-censor-bar",
 image, mask = text_strokes()
 check(textdet._false_positive_reason(image, mask) is None,
       "真实笔画文字不被误杀")
+# 两条边缘实现都必须认得出笔画：曾经只有无 cv2 的 NumPy 分支能过，
+# 真实 ML 环境装了 opencv 后 Canny 的 1px 边缘落在掩膜外，误杀真文字。
+gray = np.asarray(textdet.Image.fromarray(image).convert("L"))
+check(textdet._edge_density_numpy(gray, mask) >= textdet.FP_EDGE,
+      "NumPy 边缘分支认得真实笔画")
+try:
+    import cv2  # noqa: F401
+
+    check(textdet._edge_density_cv2(gray, mask) >= textdet.FP_EDGE,
+          "cv2/Canny 边缘分支认得真实笔画")
+except ImportError:
+    print("  skip  cv2/Canny 分支（当前解释器没有 opencv）")
 
 image, mask = flat_skin()
 check(textdet._false_positive_reason(image, mask) == "low-edge-density",

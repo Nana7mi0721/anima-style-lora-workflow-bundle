@@ -239,7 +239,14 @@ class LamaInpainter:
                 return self.model(img_t, mask_t)
         try:
             out = _run()
+        except torch.cuda.OutOfMemoryError:
+            # OOM must reach inpaint()'s full-pass handler, which empties the
+            # cache and downgrades to tiled mode.  Retrying here would use even
+            # more VRAM (fp32) and hit OOM again.
+            raise
         except (RuntimeError, TypeError) as exc:
+            if "out of memory" in str(exc).lower():
+                raise
             _log(f"autocast {self.amp_dtype} failed ({exc.__class__.__name__}); retrying fp32")
             out = self.model(img_t, mask_t)
         out = out[0, :, : h, : w].clamp(0, 1)

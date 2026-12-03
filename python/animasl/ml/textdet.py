@@ -374,19 +374,47 @@ FP_EDGE = 0.03
 FP_FILL = 0.6
 
 
+def _edge_density_numpy(gray: np.ndarray, sel: np.ndarray) -> float:
+    """Fallback edge density using NumPy central differences."""
+    if not sel.any():
+        return 0.0
+    gy, gx = np.gradient(gray.astype(np.float32))
+    mag = np.hypot(gx, gy)
+    return float((mag[sel] > 24.0).mean())
+
+
+def _edge_density_cv2(gray: np.ndarray, sel: np.ndarray) -> float:
+    """Canny edge density, tolerant of 1px edge/mask misalignment.
+
+    Canny returns a 1px skeleton; on thin 2px strokes that skeleton can sit on
+    the pixel just outside the detector mask.  Count mask pixels that have an
+    edge within their 3x3 neighbourhood instead of requiring the edge to land
+    exactly on the mask pixel (this used to kill real text when cv2 was
+    installed, while the np.gradient fallback happened to pass).
+    """
+    if not sel.any():
+        return 0.0
+    import cv2
+
+    edges = cv2.Canny(gray, 50, 150)
+    if not edges.any():
+        return 0.0
+    near = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
+    return float((near[sel] > 0).mean())
+
+
 def _edge_density(gray: np.ndarray, sel: np.ndarray) -> float:
     """Fraction of mask pixels that carry a real edge (text strokes have many)."""
     if not sel.any():
         return 0.0
     try:
-        import cv2
-
-        edges = cv2.Canny(gray, 50, 150)
-        return float((edges[sel] > 0).mean())
+        import cv2  # noqa: F401
     except Exception:
-        gy, gx = np.gradient(gray.astype(np.float32))
-        mag = np.hypot(gx, gy)
-        return float((mag[sel] > 24.0).mean())
+        return _edge_density_numpy(gray, sel)
+    try:
+        return _edge_density_cv2(gray, sel)
+    except Exception:
+        return _edge_density_numpy(gray, sel)
 
 
 def _false_positive_reason(region: np.ndarray, mask: np.ndarray,

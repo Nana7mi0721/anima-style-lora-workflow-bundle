@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, buildArgs, datasetFacts, stageParamError } from '../lib/run.js'
+import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, buildArgs, datasetFacts, resolvePython, stageParamError } from '../lib/run.js'
 import { registerAnimaTools } from '../lib/tools.js'
 
 const bundleRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -33,6 +33,18 @@ const pyVersion = /^__version__ = "([^"]+)"/m.exec(
   readFileSync(join(bundleRoot, 'python', 'animasl', '__init__.py'), 'utf8'),
 )?.[1]
 check(pkgVersion === pyVersion, `package.json 与 animasl.__version__ 一致（${pkgVersion} vs ${pyVersion}）`)
+
+// 非 Windows 机器上解释器常叫 python3，且 venv 在 bin/ 下；兜底不能写死 python。
+const fallbackPy = resolvePython({
+  config: () => ({
+    python: '',
+    runtimeDir: join(tmpdir(), 'animasl-no-runtime'),
+    pythonDir: join(tmpdir(), 'animasl-no-python-dir'),
+    animaLoraDir: join(tmpdir(), 'animasl-no-anima-lora'),
+  }),
+})
+check(fallbackPy === (process.platform === 'win32' ? 'python' : 'python3'),
+  `解释器兜底按平台选择（${fallbackPy}）`)
 
 // ---- 1. 该报错的组合 --------------------------------------------------------
 

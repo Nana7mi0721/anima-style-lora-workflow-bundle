@@ -267,3 +267,12 @@ node test/check-patch.mjs --asar "<path-to-dsh-app.asar>"
     与真实 RF-DETR / LaMa 推理；GPU 吞吐与 PSNR 需在有 ML 环境的机器上复测。
   - 未在 DSH 桌面端手动点开设置页 / 新建预设会话验证样式与 Standard/PTC 两种模式；
     需重启桌面端后人工确认「Anima风格LoRA全流程」无红色加载失败徽标。
+- **验收后修复（2026-12-03）**：
+  - `textdet._edge_density` 的 cv2/Canny 分支改为「掩膜像素 3×3 邻域内有边缘」，
+    修复装了 `opencv-python` 时把真实笔画文字误判为 `low-edge-density` 的 P0；
+    `test/text-fp-offline.py` 在有 cv2 / 无 cv2 两种解释器下均通过（7 项 / 6 项）。
+  - `inpaint._forward_crop` 遇 `torch.cuda.OutOfMemoryError` 或 `"out of memory"`
+    原样上抛，保证外层 `empty_cache()` + tiled 降级能生效；新增
+    `test/inpaint-oom-offline.py`（无 torch 时自动 SKIP）。
+  - `lib/run.js` 的解释器兜底补 `venv/bin/python` 与非 Windows 的 `python3`；
+    `test/families-offline.py` 在临时 home 下先建 `datasets/`。
