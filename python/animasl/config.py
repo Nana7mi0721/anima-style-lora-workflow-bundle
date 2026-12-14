@@ -455,21 +455,65 @@ class Dataset:
                 for name, base in self.bucket_dirs(work_set)}
 
 
+def _venv_site_packages(py_path: str) -> list[Path]:
+    """Locate site-packages dirs belonging to a venv interpreter path (best-effort)."""
+    p = Path(py_path)
+    venv_root = p.parent.parent
+    out: list[Path] = []
+    win_sp = venv_root / "Lib" / "site-packages"
+    if win_sp.is_dir():
+        out.append(win_sp)
+    lib_dir = venv_root / "lib"
+    if lib_dir.is_dir():
+        for cand in sorted(lib_dir.glob("python*/site-packages")):
+            if cand.is_dir():
+                out.append(cand)
+    return out
+
+
+def venv_has_package(py_path: str, package: str) -> bool:
+    """Quick filesystem check whether a venv has `package` (or .pth redirects).
+
+    Avoids the empty-`.venv` trap (`uv run --no-sync` creating a bare venv with
+    no dependencies that still passes `Path.exists()`).
+    """
+    sp_dirs = _venv_site_packages(py_path)
+    if not sp_dirs:
+        return True
+    for sp in sp_dirs:
+        if (sp / package).exists() or (sp / f"{package}.py").exists():
+            return True
+        if any(sp.glob("*.pth")):
+            return True
+    return False
+
+
 def find_python(cfg: Config) -> str:
     """Pick the interpreter used for the core stages (needs requests+pillow)."""
     import shutil
     import sys
 
-    candidates = [
+    explicit = [
         cfg.get("python", ""),
         os.environ.get("ANIMASL_PYTHON", ""),
-        str(runtime_dir() / "venv" / "Scripts" / "python.exe"),
-        str(BUNDLE_ROOT / "python" / ".venv" / "Scripts" / "python.exe"),
-        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "Scripts" / "python.exe"),
-        sys.executable,
-        shutil.which("python") or "",
     ]
-    for cand in candidates:
+    for cand in explicit:
+        if cand and Path(cand).exists():
+            return cand
+
+    auto_venvs = [
+        str(runtime_dir() / "venv" / "Scripts" / "python.exe"),
+        str(runtime_dir() / "venv" / "bin" / "python"),
+        str(BUNDLE_ROOT / "python" / ".venv" / "Scripts" / "python.exe"),
+        str(BUNDLE_ROOT / "python" / ".venv" / "bin" / "python"),
+        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "Scripts" / "python.exe"),
+        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "bin" / "python"),
+    ]
+    existing_venvs = [c for c in auto_venvs if c and Path(c).exists()]
+    for cand in existing_venvs:
+        if venv_has_package(cand, "requests"):
+            return cand
+    for cand in [sys.executable, shutil.which("python") or "", *existing_venvs]:
         if cand and Path(cand).exists():
             return cand
     return "python"
@@ -477,14 +521,23 @@ def find_python(cfg: Config) -> str:
 
 def find_ml_python(cfg: Config) -> str:
     """Interpreter that owns torch + rfdetr (the text detect/inpaint stage)."""
-    candidates = [
-        cfg.get("ml_python", ""),
+    explicit = cfg.get("ml_python", "")
+    if explicit and Path(explicit).exists():
+        return explicit
+    auto_venvs = [
         str(runtime_dir() / "venv" / "Scripts" / "python.exe"),
+        str(runtime_dir() / "venv" / "bin" / "python"),
         str(BUNDLE_ROOT / "python" / ".venv" / "Scripts" / "python.exe"),
+        str(BUNDLE_ROOT / "python" / ".venv" / "bin" / "python"),
+        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "Scripts" / "python.exe"),
+        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "bin" / "python"),
     ]
-    for cand in candidates:
-        if cand and Path(cand).exists():
+    existing_venvs = [c for c in auto_venvs if c and Path(c).exists()]
+    for cand in existing_venvs:
+        if venv_has_package(cand, "torch"):
             return cand
+    for cand in existing_venvs:
+        return cand
     return find_python(cfg)
 
 

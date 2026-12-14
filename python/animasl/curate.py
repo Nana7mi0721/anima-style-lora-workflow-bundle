@@ -66,13 +66,22 @@ def load_meta(ds) -> dict[str, dict]:
 
 
 def probe_image(path: Path) -> dict:
+    """Decode-verify image dimensions and integrity (catches truncated JPEGs/PNGs)."""
     info = {"width": 0, "height": 0, "mode": "", "bytes": path.stat().st_size if path.exists() else 0,
             "error": ""}
     try:
-        with Image.open(path) as im:
-            info["width"], info["height"] = im.size
-            info["mode"] = im.mode
-            im.verify()
+        from PIL import ImageFile
+        prev_trunc = ImageFile.LOAD_TRUNCATED_IMAGES
+        ImageFile.LOAD_TRUNCATED_IMAGES = False
+        try:
+            with Image.open(path) as im:
+                info["width"], info["height"] = im.size
+                info["mode"] = im.mode
+                im.load()
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = prev_trunc
+        if info["width"] <= 0 or info["height"] <= 0:
+            info["error"] = f"invalid-dimensions({info['width']}x{info['height']})"
     except Exception as exc:
         info["error"] = f"{type(exc).__name__}: {exc}"
     return info
@@ -322,13 +331,20 @@ def cmd_import(ds, src: str, unpack: bool = True, move: bool = False,
         net.write_jsonl(ds.pipe_dir / "raw_posts.jsonl", merged)
     if staging.exists():
         shutil.rmtree(staging, ignore_errors=True)
+    unreadable = [r for r in rows if r.get("status") == "unreadable"]
     print(f"[import] 导入 {copied} 张 -> {ds.raw_dir}"
           + (f"（含同名 txt 侧车 {side_copied} 条）" if side_copied else ""))
+    if unreadable:
+        sample = "、".join(str(r["filename"]) for r in unreadable[:6])
+        print(f"         ⚠️ 其中 {len(unreadable)} 张损坏/截断无法解码（{sample}"
+              + (" …" if len(unreadable) > 6 else "")
+              + "）——请检查源图或先跑 screen 剔除，否则会在 families 阶段报错")
     if sidecars and not dry_run and side_copied < len(sidecars):
         print(f"         注意：{len(sidecars) - side_copied} 条侧车没搬过来（同名图片没被导入？）")
     if others:
         print(f"         跳过非图 {len(others)} 个（已在报告里逐条列出）")
-    return {"rows": rows, "count": copied, "sidecars": side_copied, "skipped": len(others)}
+    return {"rows": rows, "count": copied, "sidecars": side_copied, "skipped": len(others),
+            "unreadable": len(unreadable)}
 
 
 # --------------------------------------------------------------------------
@@ -1041,14 +1057,32 @@ def _names_from_file(ds, spec: str) -> list[str]:
     return names
 
 
-def _expand_names(ds, names) -> list[str]:
-    """names 可以是 list、`0001,0002`，或 `@清单文件`（见 _names_from_file）。"""
+def _expand_names(ds, names, pool: list[str] | None = None) -> list[str]:
+    """names 可以是 list、`0001,0002`、`0001-0012`、`0001*`，或 `@清单文件`。"""
     if isinstance(names, (list, tuple, set)):
-        return [str(n).strip() for n in names if str(n).strip()]
-    text = str(names or "").strip()
-    if text.startswith("@"):
-        return _names_from_file(ds, text[1:])
-    return [n.strip() for n in text.split(",") if n.strip()]
+        raw_tokens = [str(n).strip() for n in names if str(n).strip()]
+    else:
+        text = str(names or "").strip()
+        if text.startswith("@"):
+            raw_tokens = _names_from_file(ds, text[1:])
+        else:
+            raw_tokens = [n.strip() for n in text.split(",") if n.strip()]
+    if not pool:
+        return raw_tokens
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        is_pattern = _as_range(tok) is not None or any(ch in tok for ch in "*?[")
+        if is_pattern:
+            hits = [cand for cand in pool if _match_name(cand, [tok])]
+            expanded = hits or [tok]
+        else:
+            expanded = [tok]
+        for item in expanded:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+    return out
 
 
 def cmd_exclude(ds, names="", reason: str = "user", apply: bool = False,
@@ -1061,8 +1095,7 @@ def cmd_exclude(ds, names="", reason: str = "user", apply: bool = False,
 
       * `names` 里每张图 → 移动到 `_excluded/<reason>/`，`_pipeline/user_deleted.json`
         只追加一条（记当前文件名、所有旧名、归档路径、原因、时间）；
-      * `names` 也可以写 `"@E:/tmp/list.txt"`：从文件逐行读名字（# 注释、空行、BOM 都处理），
-        批量淘汰几十张时不用在命令行里拼一长串；
+      * `names` 支持逗号分隔、编号区间 `0001-0012`、通配 `0001*`，以及 `"@E:/tmp/list.txt"`；
       * `missing: true` 是**事后补账**：把 per_image.json / rename_map.csv 里知道、
         但工作集里已经不在的图补进清单（archived 为空，只留证据不搬文件）；
       * `undo: true` → 按清单里的归档路径搬回**原来的桶**（entries 里记了 bucket），并标记
@@ -1072,7 +1105,11 @@ def cmd_exclude(ds, names="", reason: str = "user", apply: bool = False,
     """
     ds.ensure_dirs()
     st = state.load(ds)
-    want = _expand_names(ds, names)   # "@清单.txt" 也在这里展开
+    if undo:
+        pool = [str(e.get("name") or "") for e in state.load_user_deleted(ds)["entries"] if e.get("name")]
+    else:
+        pool = [p.name for p in (ds.work_images(work_set) or ds.raw_images())]
+    want = _expand_names(ds, names, pool=pool)   # 范围 / 通配 / "@清单.txt" 统一展开
     rows: list[dict] = []
 
     if undo:

@@ -171,35 +171,102 @@ def collect_subsets(ds, subdirs: list[str] | None, base: Path | None = None,
     return out
 
 
+_DIFF_BUCKET_RX = re.compile(r"^diff(\d+)(?:[a-zA-Z_-][a-zA-Z0-9_-]*)?$")
+
+
+def _diff_k(name: str) -> int | None:
+    """识别 diff<k> 或 diff<k><后缀>（如 diff1b / diff2_clean），返回 k；不是则返回 None。"""
+    m = _DIFF_BUCKET_RX.fullmatch(str(name or "").strip())
+    if not m:
+        return None
+    k = int(m.group(1))
+    return k if k > 0 else None
+
+
+def parse_repeats_spec(spec: str) -> dict[str, int]:
+    """解析 `diff1:4,diff2:3` 或 `diff1=4,diff2=3` 为 `{bucket: repeats}`。"""
+    out: dict[str, int] = {}
+    for chunk in re.split(r"[,，]+", str(spec or "").strip()):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        sep = ":" if ":" in chunk else ("=" if "=" in chunk else "")
+        if not sep:
+            raise SystemExit(
+                f"[makecfg] --repeats 格式错误：{chunk!r}（需要 桶名:次数，如 diff1:4,diff2:3）"
+            )
+        name, val = chunk.split(sep, 1)
+        name = name.strip()
+        try:
+            rep = int(val.strip())
+        except ValueError as exc:
+            raise SystemExit(
+                f"[makecfg] --repeats 的次数必须是整数：{chunk!r}"
+            ) from exc
+        if not name or rep < 1:
+            raise SystemExit(
+                f"[makecfg] --repeats 桶名不能为空且次数必须 >= 1：{chunk!r}"
+            )
+        out[name] = rep
+    return out
+
+
 def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
          dim: int | None = None, lr: float | None = None, epochs: int | None = None,
          resolution: int = 1280, batch: int = 1, grad_accum: int = 1,
          repeats: dict[str, int] | None = None,
-         allow_out_of_band: bool = False) -> dict:
+         allow_out_of_band: bool = False,
+         min_bucket_reso: int = 640, max_bucket_reso: int = 0,
+         bucket_reso_steps: int = 64) -> dict:
     kind = kind if kind in KINDS else "style"
     k = KINDS[kind]
     total = sum(s["count"] for s in subsets)
     if total == 0:
         raise SystemExit("[makecfg] 没有找到任何图片，先跑 rename/wash")
 
+    min_bres = int(min_bucket_reso or 640)
+    max_bres = int(max_bucket_reso or resolution)
+    step_bres = int(bucket_reso_steps or 64)
+    if min_bres <= 0 or max_bres <= 0 or step_bres <= 0 or min_bres > max_bres:
+        raise SystemExit(
+            f"[makecfg] bucket 分辨率参数非法：min={min_bres}, max={max_bres}, steps={step_bres}"
+        )
+
     rk = dim or rank_for(kind, total)
     # per-subset repeats: differentiated weighting when several folders are used
     reps: dict[str, int] = {}
+    auto_repeats_note = ""
     if repeats:
         reps = {k2: int(v) for k2, v in repeats.items()}
     elif len(subsets) == 1:
         reps[subsets[0]["name"]] = repeats_for(total)
     else:
-        base = repeats_for(total)
-        core = next((s["name"] for s in subsets
-                     if s["name"].lower() in ("core", "latest", "before")), subsets[-1]["name"])
-        for s in subsets:
-            reps[s["name"]] = base if s["name"] == core else 1
-        # balance: core x repeat close to the largest other product, never below 1
-        biggest_other = max([s["count"] for s in subsets if s["name"] != core] or [0])
-        core_count = max([s["count"] for s in subsets if s["name"] == core] or [1])
-        if biggest_other > core_count * reps[core]:
-            reps[core] = min(8, math.ceil(biggest_other / max(core_count, 1)))
+        diff_ks = {s["name"]: _diff_k(s["name"]) for s in subsets}
+        if all(v is not None for v in diff_ks.values()):
+            # kanzarin B2：桶名全是 diff<k>（或 diff<k>b）时不存在 "core" 桶概念，
+            # 绝不能把 subsets[-1]（如 diff5）按 core 抬到 ×8 —— 直接按 1/√k 权重算。
+            max_k = max(int(v) for v in diff_ks.values() if v is not None)
+            base = repeats_for(total)
+            if max_k >= 2 and base < 2:
+                base = min(8, max(4, math.ceil(math.sqrt(max_k))))
+            for s in subsets:
+                kv = int(diff_ks[s["name"]] or 1)
+                reps[s["name"]] = max(1, int(round(base / math.sqrt(kv))))
+            auto_repeats_note = (
+                f"diff* 差分桶按 1/√k 公式自动推算 repeats（base={base}，未启用 core 桶放大）；"
+                f"如需精确指定请传 --repeats 或 --subdirs name:repeats"
+            )
+        else:
+            base = repeats_for(total)
+            core = next((s["name"] for s in subsets
+                         if s["name"].lower() in ("core", "latest", "before")), subsets[-1]["name"])
+            for s in subsets:
+                reps[s["name"]] = base if s["name"] == core else 1
+            # balance: core x repeat close to the largest other product, never below 1
+            biggest_other = max([s["count"] for s in subsets if s["name"] != core] or [0])
+            core_count = max([s["count"] for s in subsets if s["name"] == core] or [1])
+            if biggest_other > core_count * reps[core]:
+                reps[core] = min(8, math.ceil(biggest_other / max(core_count, 1)))
 
     per_epoch = sum(s["count"] * reps.get(s["name"], 1) for s in subsets) / max(batch * grad_accum, 1)
     exposure = sum(k["exposure"]) / 2
@@ -244,9 +311,14 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
         "network_dim": rk, "network_alpha": rk, "learning_rate": lr_use,
         "max_train_epochs": ep, "steps_per_epoch": round(per_epoch, 1),
         "total_steps": int(per_epoch * ep), "target_exposure": exposure,
-        "resolution": resolution, "batch_size": batch, "gradient_accumulation_steps": grad_accum,
+        "resolution": resolution,
+        "min_bucket_reso": min_bres,
+        "max_bucket_reso": max_bres,
+        "bucket_reso_steps": step_bres,
+        "batch_size": batch, "gradient_accumulation_steps": grad_accum,
         "save_every_n_epochs": save_every, "lr_warn": warn,
         "epochs_note": ep_note,
+        "auto_repeats_note": auto_repeats_note,
     }
 
 
@@ -310,6 +382,9 @@ network_train_unet_only = true
 
 def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
     res = p["resolution"]
+    min_bres = p.get("min_bucket_reso", 640)
+    max_bres = p.get("max_bucket_reso", res)
+    step_bres = p.get("bucket_reso_steps", 64)
     lines = [
         "# dataset config -- generated by animasl",
         f"# {p['count']} images across {len(p['subsets'])} subset(s)",
@@ -317,9 +392,9 @@ def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
         "[general]",
         "enable_bucket = true",
         "bucket_no_upscale = true",
-        "min_bucket_reso = 640",
-        f"max_bucket_reso = {res}",
-        "bucket_reso_steps = 64",
+        f"min_bucket_reso = {min_bres}",
+        f"max_bucket_reso = {max_bres}",
+        f"bucket_reso_steps = {step_bres}",
         "shuffle_caption = false",
         "keep_tokens = 1",
         "",
@@ -384,7 +459,11 @@ def _rationale(p: dict, name: str, cfg_dir: Path) -> str:
         f"| {s['name']} | {s['count']} | {p['repeats'].get(s['name'], 1)} | "
         f"{s['count'] * p['repeats'].get(s['name'], 1)} |" for s in p["subsets"])
     warn = f"\n> ⚠️ {p['lr_warn']}\n" if p["lr_warn"] else ""
+    rep_warn = f"\n> ⚠️ {p['repeats_warn']}\n" if p.get("repeats_warn") else ""
     note = f"\n> ℹ️ {p['repeats_note']}\n" if p.get("repeats_note") else ""
+    min_bres = p.get("min_bucket_reso", 640)
+    max_bres = p.get("max_bucket_reso", p["resolution"])
+    step_bres = p.get("bucket_reso_steps", 64)
     return f"""# {name} 训练配置说明（自动生成）
 
 - 目标类型：**{p['kind_name']}**，有效图片 **{p['count']}** 张
@@ -393,13 +472,13 @@ def _rationale(p: dict, name: str, cfg_dir: Path) -> str:
 - 训练长度：**{p['max_train_epochs']} epoch** × {p['steps_per_epoch']} steps/epoch ≈ **{p['total_steps']} steps**
   （目标曝光 {p['target_exposure']:g} 次/图）
 - 保存间隔：每 **{p['save_every_n_epochs']}** epoch（≈{p['save_every_n_epochs'] * p['steps_per_epoch']:.0f} steps）
-- 分辨率：{p['resolution']}（bucket 640~{p['resolution']}，不上采样），batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}
+- 分辨率：{p['resolution']}（bucket {min_bres}~{max_bres}，step {step_bres}，不上采样），batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}
 - 触发词：{p['trigger'] or '（未设置——记得在 caption 里置首）'}
 
 | subset | 图片数 | repeats | 有效样本 |
 |---|---:|---:|---:|
 {rows}
-{warn}{note}
+{warn}{rep_warn}{note}
 ## 生成后的检查清单
 
 - [ ] 每张 caption 都有触发词且在首位（`anima_wash --trigger`）
@@ -428,31 +507,47 @@ def _toml_kv(text: str) -> dict[str, str]:
 def _config_rows(stage1_text: str, dataset_text: str) -> dict[str, str]:
     """把「真正影响训练的东西」摊平成可 diff 的键值表。
 
-    stage1 的扁平 key 之外，dataset toml 的 [[datasets.subsets]] 也必须算进来 ——
-    「10 个桶改成 7 个桶」只体现在这里，不覆盖它就永远 diff 不出东西。
+    stage1 的扁平 key 之外，dataset toml 的 [general] / [[datasets]] / [[datasets.subsets]]
+    也必须算进来 —— 「10 个桶改成 7 个桶」或「bucket_reso_steps 64 -> 16」都体现在这里。
     """
     rows = {f"stage1.{k}": v for k, v in _toml_kv(stage1_text).items()}
+    section = ""
     subset = ""
     for line in (dataset_text or "").splitlines():
         line = line.strip()
         if line.startswith("[[datasets.subsets]]"):
+            section = "subset"
             subset = "?"
             continue
-        if line.startswith("["):
+        if line.startswith("[[datasets]]"):
+            section = "datasets"
             subset = ""
             continue
-        if not subset or not line or line.startswith("#") or "=" not in line:
+        if line.startswith("[general]"):
+            section = "general"
+            subset = ""
+            continue
+        if line.startswith("["):
+            section = ""
+            subset = ""
+            continue
+        if not section or not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
         key = key.strip()
         value = value.strip()
-        if key == "image_dir":
-            # 绝对前缀每次都可能不同，只比最后一段（桶名）
-            bucket = Path(value.strip('"')).name or subset
-            subset = bucket
-            rows[f"dataset.subset[{bucket}].dir"] = bucket
-        else:
-            rows[f"dataset.subset[{subset}].{key}"] = value
+        if section == "subset":
+            if key == "image_dir":
+                # 绝对前缀每次都可能不同，只比最后一段（桶名）
+                bucket = Path(value.strip('"')).name or subset
+                subset = bucket
+                rows[f"dataset.subset[{bucket}].dir"] = bucket
+            else:
+                rows[f"dataset.subset[{subset}].{key}"] = value
+        elif section == "general" and key in ("min_bucket_reso", "max_bucket_reso", "bucket_reso_steps"):
+            rows[f"dataset.general.{key}"] = value
+        elif section == "datasets" and key in ("resolution", "batch_size"):
+            rows[f"dataset.{key}"] = value
     return rows
 
 
@@ -485,6 +580,8 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
     lines.append(f"图片      {p['count']} 张")
     for s in p["subsets"]:
         lines.append(f"          {s['name']:<14} {s['count']:>5} 张 × {p['repeats'].get(s['name'], 1)}")
+    if p.get("repeats_warn"):
+        lines.append(f"          ⚠️ {p['repeats_warn']}")
     if p.get("repeats_note"):
         lines.append(f"          ℹ️ {p['repeats_note']}")
     # A1：根目录散图对 makecfg 隐形（collect_subsets 只扫子目录）。这里明确报数 + 去处，
@@ -497,20 +594,34 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
     health: dict = {}
     unknown: list[str] = []
     zombie: list[str] = []
+    ignored_issues: set[str] = set()
     try:
         rules = wash.load_rules(ds)
+        ignored_issues = {str(x).strip() for x in (rules.get("ignore_issues") or []) if str(x).strip()}
         health = state.caption_health(ds, trigger=p.get("trigger") or "",
                                       min_tags=int(rules.get("min_tags") or 20),
                                       max_tags=int(rules.get("max_tags") or 45))
+        over_n = len(health["over_max"])
+        under_n = len(health["under_min"])
+        over_label = (f"{over_n} 张（已按 wash_rules.json ignore_issues 忽略）"
+                      if "too-many-tags" in ignored_issues and over_n
+                      else (f"{over_n} 张（例：{', '.join(health['over_max'][:8])}"
+                            + (" …" if over_n > 8 else "") + "）" if over_n else "0"))
+        under_label = (f"{under_n} 张（已按 wash_rules.json ignore_issues 忽略）"
+                       if "too-few-tags" in ignored_issues and under_n
+                       else (f"{under_n} 张（例：{', '.join(health['under_min'][:8])}"
+                             + (" …" if under_n > 8 else "") + "）" if under_n else "0"))
         lines.append(f"caption   有 txt {health['captions']} / 图 {health['images']}"
-                     f"；缺 txt {health['missing_txt']}；空 {health['empty']}"
-                     f"；孤立 txt {health['orphan_txt']}")
-        lines.append(f"          标签数 min {health['min_tags']} / avg {health['avg_tags']}"
-                     f" / max {health['max_tags']}；低于下限 {health['under_min']}"
-                     f"；高于上限 {health['over_max']}")
-        lines.append(f"          触发词不在首位 {health['trigger_not_first']}"
+                     f"；缺 txt {len(health['missing_txt'])}；空 {len(health['empty'])}"
+                     f"；孤立 txt {len(health['orphan_txt'])}")
+        lines.append(f"          标签数（不含触发词）min {health['min_tags']} / avg {health['avg_tags']}"
+                     f" / max {health['max_tags']}；低于下限 {under_label}"
+                     f"；高于上限 {over_label}")
+        lines.append(f"          触发词不在首位 {len(health['trigger_not_first'])}"
                      f"；出现两次以上 {health.get('trigger_twice', 0)}")
         td = dicts.load(ds.cfg)
+        rating_set = {str(x).strip().lower() for x in (rules.get("rating_tags") or [])}
+        desc_wl = {str(x).strip().lower() for x in (rules.get("descriptor_whitelist") or [])}
         seen: set[str] = set()
         # 图桶才是成品落点：images/ 在桶化之后是空的，只读它会把「标签统计」永远数成 0。
         work = ds.work_images() or ds.images() or ds.raw_images()
@@ -523,6 +634,9 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
                 if tag and not tag.startswith("@"):
                     seen.add(tag)
         for tag in sorted(seen):
+            low = tag.strip().lower()
+            if low in rating_set or low in desc_wl:
+                continue
             key = wash.lookup_key(tag)
             rec = td.meta.get(key)
             if rec is None:
@@ -540,6 +654,9 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
     except Exception as exc:                      # 体检归体检，别挡住出配置
         lines.append(f"（caption/标签体检跳过：{exc}）")
 
+    min_bres = p.get("min_bucket_reso", 640)
+    max_bres = p.get("max_bucket_reso", p["resolution"])
+    step_bres = p.get("bucket_reso_steps", 64)
     lines += ["",
               f"rank      {p['network_dim']} / alpha {p['network_alpha']}"
               f"（由图片数 {p['count']} + kind 决定）",
@@ -549,9 +666,11 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
               f" -> ~{p['steps_per_epoch']} steps/epoch，共 ~{p['total_steps']} steps"
               + (f"  ⚠️ {p['epochs_note']}" if p.get("epochs_note") else ""),
               f"保存      save_every_n_epochs = {p['save_every_n_epochs']}",
-              f"分辨率    {p['resolution']}  batch {p['batch_size']}"
+              f"分辨率    {p['resolution']}（bucket {min_bres}~{max_bres} step {step_bres}）  batch {p['batch_size']}"
               f" × grad-accum {p['gradient_accumulation_steps']}"]
-    if health.get("under_min") or health.get("over_max") or unknown or zombie:
+    eff_under = health.get("under_min") if "too-few-tags" not in ignored_issues else []
+    eff_over = health.get("over_max") if "too-many-tags" not in ignored_issues else []
+    if eff_under or eff_over or unknown or zombie:
         lines += ["", "⚠️ 上面有需要你拍板的项：标签数越界 / 词典里查不到的标签。"
                       "训练前建议先 wash + dict-check 收拾干净。"]
 
@@ -602,26 +721,39 @@ def _prune_backup_generations(cfg_dir: Path, keep: int = 1) -> int:
 def _families_repeats(ds, subsets: list[dict]):
     """diff<k> 桶的 per-桶 repeats 来自 families 阶段（按族实际张数加权）。
 
-    返回 (repeats_dict, 说明文字)；不适用时 (None, "")。只认全部子集都是 diff<数字>、
-    且 families.json 的桶集合与当前子集完全一致的场景 —— 用户手工改过桶名/增删桶时
-    宁可按 makecfg 原有逻辑算，也不要拿过期权重去训。
+    返回 (repeats_dict, 说明或警告文字)；不适用时 (None, "" 或 警告)。
+    同时兼容新版顶层 `repeats` 键与旧版 `buckets[name].repeats` 嵌套格式。
+    用户手工拆出 diff1b/diff2b 或增删桶导致键集不符时返回 (None, warning)，
+    由调用方显式打告警并交给 plan() 的 1/√k 回退公式（不再静默走 core ×8）。
     """
     path = ds.pipe_dir / "families.json"
     if not path.exists():
         return None, ""
     names = [s["name"] for s in subsets]
-    if not names or not all(n.startswith("diff") and n[4:].isdigit() for n in names):
+    if not names or not any(_diff_k(n) is not None for n in names):
         return None, ""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None, ""
     reps = data.get("repeats") or {}
-    if set(names) != set(reps.keys()):
-        return None, ""
-    out = {n: max(1, int(reps[n])) for n in names}
-    return out, (f"per-桶 repeats 取自 _pipeline/families.json（diff<k> 桶，按族实际张数加权；"
-                 f"想重算就跑 families）")
+    if not reps and isinstance(data.get("buckets"), dict):
+        reps = {
+            k: v["repeats"]
+            for k, v in data["buckets"].items()
+            if isinstance(v, dict) and v.get("repeats") is not None
+        }
+    all_strict_diff = all(n.startswith("diff") and n[4:].isdigit() for n in names)
+    if all_strict_diff and set(names) == set(reps.keys()):
+        out = {n: max(1, int(reps[n])) for n in names}
+        return out, (f"per-桶 repeats 取自 _pipeline/families.json（diff<k> 桶，按族实际张数加权；"
+                     f"想重算就跑 families）")
+    warn = (
+        f"_pipeline/families.json 的 repeats 键集（{sorted(reps.keys()) or '空'}）与当前子集"
+        f"（{sorted(names)}）不符，已回退自动权重（未用过期值）；如需精确 per-桶权重请用 "
+        f"--repeats 或 --subdirs name:repeats 显式指定"
+    )
+    return None, warn
 
 
 def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "style",
@@ -632,7 +764,9 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
                 dataset_dir: str | None = None, force: bool = False,
                 dedup_mode: str = "fingerprint", phash_distance: int = 4,
                 allow_out_of_band: bool = False,
-                keep_backups: int | None = None) -> dict:
+                keep_backups: int | None = None,
+                min_bucket_reso: int = 640, max_bucket_reso: int = 0,
+                bucket_reso_steps: int = 64) -> dict:
     name = name or ds.name
     cfg = ds.cfg
     base = Path(dataset_dir) if dataset_dir else ds.root
@@ -647,14 +781,24 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
         raise SystemExit(f"[makecfg] 子目录不存在: {missing}")
 
     repeats_note = ""
+    repeats_warn = ""
     if repeats is None:
-        fam_reps, repeats_note = _families_repeats(ds, subsets)
+        fam_reps, fam_msg = _families_repeats(ds, subsets)
         if fam_reps:
             repeats = fam_reps
+            repeats_note = fam_msg
+        elif fam_msg:
+            repeats_warn = fam_msg
 
     p = plan(ds, subsets, kind=kind, trigger=trigger, dim=dim, lr=lr, epochs=epochs,
              resolution=resolution, batch=batch, grad_accum=grad_accum, repeats=repeats,
-             allow_out_of_band=allow_out_of_band)
+             allow_out_of_band=allow_out_of_band,
+             min_bucket_reso=min_bucket_reso, max_bucket_reso=max_bucket_reso,
+             bucket_reso_steps=bucket_reso_steps)
+    if not repeats_note and p.get("auto_repeats_note"):
+        repeats_note = p["auto_repeats_note"]
+    p["repeats_note"] = repeats_note
+    p["repeats_warn"] = repeats_warn
 
     models = Path(cfg.models_dir)
     paths = {
@@ -695,6 +839,8 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
         print(f"    ⚠️ {p['epochs_note']}")
     for s in p["subsets"]:
         print(f"    {s['name']:<12} {s['count']:>5} 张 × {p['repeats'].get(s['name'], 1)}")
+    if repeats_warn:
+        print(f"    ⚠️ {repeats_warn}")
     if repeats_note:
         print(f"    ℹ️ {repeats_note}")
     if p["lr_warn"]:

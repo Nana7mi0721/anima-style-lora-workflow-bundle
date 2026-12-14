@@ -48,6 +48,32 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 import time
 
+
+def _guard_win32_platform() -> None:
+    """Bypass Python 3.13's WMI/CIM platform.machine() hang on Windows (mikaze #2)."""
+    if sys.platform != "win32" or os.environ.get("ANIMASL_NO_PLATFORM_GUARD") == "1":
+        return
+    try:
+        import platform as _plat
+
+        arch = (
+            os.environ.get("PROCESSOR_ARCHITEW6432")
+            or os.environ.get("PROCESSOR_ARCHITECTURE")
+            or "AMD64"
+        )
+        if hasattr(_plat, "_wmi_query"):
+            def _no_wmi(*_a, **_k):
+                raise OSError("WMI query disabled by animasl platform guard")
+
+            _plat._wmi_query = _no_wmi  # type: ignore[attr-defined]
+        _orig_machine = _plat.machine
+        _plat.machine = lambda: arch or _orig_machine()
+    except Exception:
+        pass
+
+
+_guard_win32_platform()
+
 import numpy as np
 import torch
 from PIL import Image

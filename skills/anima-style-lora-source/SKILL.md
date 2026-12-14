@@ -1,6 +1,6 @@
 ---
 name: anima-style-lora-source
-description: Anima 风格 LoRA 训练集的下载来源指南：yande.re / danbooru / pawchive.pw / exhentai 四个源的 API 用法与标签语义、认证方式（设置页「凭据」分组的 danbooru 用户名+API key / exhentai 三项，或 cookies.txt）、danbooru 的 Cloudflare 403 与 curl 兜底、pawchive 的图片 CDN 已失效与唯一可用的帖子 ZIP 通道（必须自报 UA、ZIP 条目名 GBK/cp437 还原）、必须走代理的域名、父子投稿去重、原图选择、文件名标签不完整等坑，以及按画师类型选源的判断。用户要求"下载数据集/抓某画师的图/从 danbooru 或 yande.re 下载/补充素材"时使用。
+description: Anima 风格 LoRA 训练集的下载来源指南：yande.re / danbooru / pawchive.pw / exhentai 四个源的 API 用法与标签语义、认证方式（设置页「凭据」分组的 danbooru 用户名+API key / exhentai 三项，或 cookies.txt）、danbooru 的 Cloudflare 403 与 curl 兜底、pawchive 的直连 CDN（n1/n2 需代理+自报非浏览器 UA）与帖子 ZIP 回退通道（Fanbox 单图帖切勿强制 zip、ZIP 条目名 GBK/cp437 还原）、下载完整性校验、必须走代理的域名、父子投稿去重、原图选择、文件名标签不完整等坑，以及按画师类型选源的判断。用户要求"下载数据集/抓某画师的图/从 danbooru 或 yande.re 下载/补充素材"时使用。
 ---
 
 # SKILL：训练集下载来源
@@ -44,9 +44,9 @@ anima_stage(stage:"fetch", dataset:"X", source:"yandere", tags:"<画师tag>", li
 
 - 接口：`GET https://danbooru.donmai.us/posts.json?tags=<tag>&limit=200&page=N`。
 - 认证：**设置页 →「Anima 风格 LoRA」→「凭据」分组**填用户名 + API key（写进 `<home>/.animasl/animasl.config.json`）；也可以继续用环境变量 `DANBOORU_LOGIN` + `DANBOORU_API_KEY`。优先级：**设置页 > 环境变量**。**匿名只能查单标签且限速极严**，多标签查询必须带认证。
-- 标签：同样下划线形式；`artist_name` 之外常用 `order:score` 之类过滤，但不要用它筛掉低分图（风格 LoRA 要的是风格覆盖，不是人气）。
+- 标签：同样下划线形式；`artist_name` 之外常用 `date:>YYYY-MM-DD` 增量过滤（实测可用），但不要用 `order:score` 筛掉低分图（风格 LoRA 要的是风格覆盖，不是人气）。
 - 页面 URL 拼 `https://danbooru.donmai.us/posts/<id>`，写进 `rename_map.csv` 的 `post_id`，方便人工回查。
-- 免费账号有每日上限；limit 一次 200，工具已做 429/Retry-After 退避。
+- 免费账号有每日上限；limit 一次 200，工具已做 429/Retry-After 退避；`fetch` 下载后会自动校验图片解码完整性（防偶发 8192 字节半截图进库，截断图自动重试一次，仍坏则丢弃并记 `status=corrupt`）。
 - **Cloudflare 与 curl 兜底（别误判成"凭据没配"）**：danbooru 的拦截规则 ≈「Chrome UA + 非浏览器 TLS 指纹 = 机器人」，`requests` 直发**一律 403** `<title>Just a moment...</title>`。工具在识别到挑战页后会自动改用 **curl 子进程**重放（代理 / `-u login:key` / Referer / 按主机过滤的 cookie 都跟着转），curl 侧用自报家门的 UA（`curl_user_agent`，默认 `animasl/0.1 (+curl)`）。⇒ **千万别把浏览器 UA 填进 `curl_user_agent`**，那反而必被拦。`anima_doctor` 里那行 `danbooru.donmai.us HTTP 403` 是挑战页，不代表 API 不可用。直连 danbooru 是连不上的（GFW `ConnectTimeout`），它和 `cdn.donmai.us` 都在 `prefer_proxy_hosts` 里；若某次日志显示 `proxy=直连` 并 `ConnectTimeout`，**先重跑一次**（一次性抖动）。
 
 ## §4 pawchive.pw
@@ -56,69 +56,36 @@ anima_stage(stage:"fetch", dataset:"X", source:"yandere", tags:"<画师tag>", li
 - 接口：`GET https://pawchive.pw/api/v1/posts?o=0`（50 条/页）、`GET /api/v1/creators`、`GET /api/v1/{service}/user/{creator_id}?q=&o=`、`GET /api/v1/{service}/user/{creator_id}/profile`、`POST /api/v1/{service}/user/{creator_id}/post/{post_id}`。
 - 调用：`anima_stage(stage:"fetch", dataset:"X", source:"pawchive", creator:"<creator_id>", service:"patreon", limit:200, titleFilter:"<可选子串>")`。
 - 帖子结构：`{id, user, service, title, substring, published, file:{name,node,path}, attachments:[…], has_full}`；`path` 形如 `/64/06/<sha>.png`。
-- **原图通道已经不是 CDN 了**：`n{node}.pawchive.pw` 在本机全不可用（实测 n1/n3/n4 404、n2 302 跟随后 404、n5 TLS 握手失败），唯一通道是**帖子附件里的 ZIP**——详见下节。缩略图 `https://img.pawchive.pw/thumbnail/data{path}` **别下**（分辨率不够）。
+- **原图通道选择（先直连 CDN，仅在失败且有 `.zip` 时回退 ZIP）**：
+  - 实测（kanzarin 复盘 A1/A2）：`n1/n2.pawchive.pw` **直连 200 可用**（前提：**走代理 + 自报非浏览器 UA**，浏览器 UA 会被 ddos-guard 返 403）。
+  - **Fanbox 帖 attachments 多为单张 PNG、没有 `.zip` 附件**——切勿对 Fanbox 强制传 `archiveMode:"zip"`，否则每帖都会报「没有 ZIP 附件」直接空跑！默认 `archiveMode:"auto"` 或显式 `archiveMode:"http"` 即可。
+  - **不要把 Fanbox `post_id` 当成单一差分家族**：一个 Fanbox 帖常含多幅不同画作，`families` 阶段已对 `service=="fanbox"` 自动按 `corr>=0.40` 做族内二次子聚类拆分（其余源可用 `splitCorr:0.40`）。
+  - 缩略图 `https://img.pawchive.pw/thumbnail/data{path}` **别下**（分辨率不够）。
+- **pawchive 天然无 booru 标签**：开工前即告知用户，该源 `enrich` 命中率通常只有 0~8%，默认走自动打标器（Anima Tagger）+ 视觉复核，不要反复重跑 `enrich`。
 - 主域若要 `cf_clearance`，用 `cookies:"<cookies.txt>"` 传 Netscape 格式 cookie（该站与 UA 绑定，工具会统一用固定 UA）。
-- 跳过 `.psd` / 视频（ZIP 里常混 PSD 源文件）；**ZIP 本身会被当原图通道解开**，不再是「跳过 zip」。差分图会被当独立帖子下载，交给 `families` / `dedup` 处理。
-- creator_id 怎么找：站内搜索画师名 → URL 里 `/patreon/user/<id>`。也可以先 `web_search` 拿名字再让用户确认。
+- 跳过 `.psd` / 视频；老 Patreon 帖若附带 `.zip` 且 CDN 失败时，`auto` 会自动回退到 ZIP + HTTP Range 局部读。
+- creator_id 怎么找：站内搜索画师名 → URL 里 `/patreon/user/<id>` 或 `/fanbox/user/<id>`。也可以先 `web_search` 拿名字再让用户确认。
 
-### 原图怎么下：CDN 全废，只剩帖子附的 ZIP
+### 取图通道与避坑细节：CDN 直连 vs 帖子 ZIP 回退
 
-**坑 1 —— 图片 CDN `n{node}.pawchive.pw` 在本机全不可用。** 实测（UA `animasl/0.1 (+curl)`，直连与 `http://127.0.0.1:7897` 各试一次）：
-
-| 节点 | 直连 | 走代理 |
-|---|---|---|
-| n1 / n3 / n4 | 404（`text/plain` 的 404 页） | 404 |
-| n2 | 302 → `https://n4.pawchive.pw/data/279/<sha>.jpg`（路径里被插进一段 `/279`），跟随 -L 后仍旧 404、body 162 字节 | 同左 |
-| n5 | `ConnectionError`（连接被断） | `SSLError`：**TLS 握手失败** |
-
-n6~n10 未逐个复测，按同批记录同样 404 / 握手失败。`curl --tlsv1.2 -k`、`--insecure`、`--http1.1`、换 UA、带 `Referer` **全无效**——断在握手阶段，跟证书无关。判定一条命令就够（别写成循环去耗时间）：
-
-```
-curl -sS -o /dev/null -w '%{http_code}\n' \
-  -A 'anima-style-lora/0.1 (+https://github.com/Nana7mi0721/anima-style-lora-workflow-bundle)' \
-  -x http://127.0.0.1:7897 'https://n2.pawchive.pw/data/<path>'
-# 404 / 000 / curl: (35) 都算不可用；302 且 Location 里多插了一段数字目录的，跟随后还是 404
-```
-
-**坑 2 —— 唯一通道是帖子附的 ZIP，而这条通道认 UA。** URL = `https://file.pawchive.pw/data{attachments[].path}?f=<urlquote(attachments[].name)>`（**与图片 CDN 不同主机**）。同一张 7P 包实测：
+**规则 1 —— 直连 CDN（`n1/n2.pawchive.pw`）与 `file.pawchive.pw` 都需要「代理 + 自报非浏览器 UA」：**
 
 | 请求 | 结果 |
 |---|---|
-| UA `anima-style-lora/0.1 (+https://github.com/…)`（或 `animasl/0.1 (+curl)`）+ 代理 | `200 application/zip`，`Content-Length: 76056958` |
-| **Chrome 126 浏览器 UA** + 代理 | **403**（`Server: ddos-guard`），正文原话「Are you a bot or using download tools? … no more than 1 request per second, and 5 active downloads … pretending to be a browser will result in a block.」 |
-| 任意 UA + 直连 | `ReadTimeout` |
+| 自报 UA（如 `anima-style-lora/0.1 (+https://github.com/…)` 或 `animasl/0.1 (+curl)`）+ 代理 | `n1/n2` 单图直连 **200**；`file.pawchive.pw` 附件 ZIP **200** |
+| **Chrome 126 浏览器 UA** + 代理 | **403**（`Server: ddos-guard`："pretending to be a browser will result in a block"） |
+| 任意 UA + 直连 | `ConnectionReset` / `ReadTimeout` |
 
-所以三件事同时成立才行：**走代理**、**自报家门的 UA**（工具内建 `PAW_UA`，`user_agent` 可覆盖，但**别覆盖成浏览器 UA**）、**频率 ≤1 req/s**。ZIP 是原始无损档，单个包实测 72 MB（7 张）/ 142 MB（14 张）/ 259 MB（14 张），**不要整包下载**：用 HTTP Range 只读两次——尾部 64KB 找 EOCD（`PK\x05\x06`）拿中央目录偏移，再读中央目录（`PK\x01\x02`）挑条目，两次都应回 **206**；然后按 offset 只取选中的条目。内容用 `usize` + `zlib.crc32(data) & 0xFFFFFFFF` 校验——**sha256 ≠ CDN path 名**（CDN 那份是重编码版，同一张图 4.3 MB vs zip 内 10.9 MB），别拿 path 名当哈希。
+三件事同时成立才稳：**走代理**、**自报家门的 UA**（工具内建 `PAW_UA`，**别覆盖成浏览器 UA**）、**频率 ≤1~2 req/s**。部分旧节点（如某些时期的 n4/n5）可能 404 或 TLS 失败，此时 `archiveMode:"auto"` 会在整帖直连全失败时自动尝试回退帖子附带的 `.zip`。
 
-**坑 3 —— ZIP 条目名是「GBK 被当 cp437 解出来」的乱码，要还原。** 两代包并存，先看 flag 再决定怎么解：
+**规则 2 —— ZIP 通道（仅适用于附带 `.zip` 附件的帖子，例如部分 Patreon 归档）：**
+URL = `https://file.pawchive.pw/data{attachments[].path}?f=<urlquote(attachments[].name)>`。工具使用 HTTP Range 局部读尾部 64KB EOCD + 中央目录 + 目标条目（不整包落盘），并校 `usize` + `crc32`。注意老包条目名可能是 GBK 被当 cp437 解出的乱码，工具 `_zip_name_fix` 已自动按 bit11 / `cp437 -> gbk` / 尾段文件名还原。
 
-| 包 | `general purpose flag` | bit 11（UTF-8 标志） | 正确的解名方式 |
-|---|---|---|---|
-| 新包（post_id ≥ 168M） | `0x0808` | **置位** | `name_raw.decode("utf-8")` 直接对：`緋雪 03B-7.jpg`、`愛達千琳 01-5.jpg` |
-| 老包（post_id 57M~64M） | `0x0000` | 未置位 | `name_raw.decode("cp437").encode("cp437").decode("gbk")`：`猟━ 06 A-12.jpg` |
+**推荐步骤**：
 
-判定片段（读中央目录第一条即可，不用整包）：
-
-```python
-off = <该条目 PK\x01\x02 的偏移>
-flag = struct.unpack_from("<H", cd, off + 8)[0]
-nlen = struct.unpack_from("<H", cd, off + 28)[0]
-name = cd[off + 46: off + 46 + nlen]
-print(hex(flag), bool(flag & 0x800))                 # 0x808 True / 0x0 False
-try:
-    print(name.decode("utf-8"))                       # 新包走这条
-except UnicodeDecodeError:
-    print(name.decode("cp437").encode("cp437").decode("gbk", "replace"))   # 老包走这条
-```
-
-实测 40 个包（最新 20 + 最老 20）：`bit11 stats: {True: 17, False: 20}`（另 3 个 HEAD 失败）。**老包里有 6/40 连 cp437→gbk 也解不开**（Shift-JIS 或截断名，如 post 63653860 / 63311159 / 62843536）——这时用「最后一个空格之后的纯 ASCII 尾巴」匹配（`<角色名> 03A-7.jpg` 只拿 `03A-7.jpg` 比对），中文前缀丢了不影响定位。
-
-**绕道步骤**：
-
-1. `anima_stage(stage:"fetch", dataset:"X", source:"pawchive", creator:"<id>", service:"patreon", limit:200)`——默认 `archiveMode:"auto"`：先试 CDN，全失败才转 ZIP。
-2. CDN 已知全废、不想等那段超时：`archiveMode:"zip"` 强制只走 ZIP；`"http"` 只直连（复现坑 1 用）。
-3. 先 `dryRun:true` 看会下多少（`raw_posts.jsonl` 里每个 post 的 `attachments` 数），别一头扎进几十 GB；返回的 `archives` / `zip_posts` / `archive_mode` 字段写清这次用了哪条通道。
-4. 下完 `anima_status(dataset:"X")` 核对张数，再进 `families` / `dedup`。
+1. 先 `dryRun:true` 看会下多少（避免一头扎进几十 GB），并提前告知用户 pawchive 源默认走自动打标。
+2. 保持默认 `archiveMode:"auto"`（先直连 `n1/n2` CDN，整帖全失败且存在 `.zip` 附件时自动回退 ZIP）；**Fanbox 单图帖可用 `auto` 或 `http`，禁止强制 `zip`**；仅在确认帖子都带 `.zip` 且 CDN 节点不可用时再传 `archiveMode:"zip"`。
+3. 下完 `anima_status(dataset:"X")` 核对张数（`fetch` 已自动拦截截断半截图），再进 `families`（Fanbox 自动二次子聚类） / `dedup`。
 
 ## §5 exhentai
 
@@ -142,7 +109,7 @@ except UnicodeDecodeError:
 ```
 
 - 探测顺序：候选表**直连优先**；`prefer_proxy_hosts` 命中的主机把带协议的候选提前、直连降为最后一档。命中判据是 `status_code < 500`（所以 Cloudflare 的 403 也算"这个出口通"）。
-- 实测本机只有 `http://127.0.0.1:7897` 可用：直连 danbooru `ConnectTimeout`、`7890` `ProxyError`、`socks5://…` `InvalidSchema`（没装 pysocks）。
+- 不同机器/代理客户端监听端口不同（常见 `127.0.0.1:7890` 或 `127.0.0.1:7897`），**以 `anima_doctor` 实时打印的「可用代理汇总 + 各源 UA 要求」为准**；排障时跑 `anima_doctor(proxies:true)` 看完整矩阵。
 - `curl_user_agent`：curl 兜底用的 UA，**留空/自报家门就行，别填浏览器 UA**（见 §3）。
 - 注意：本机 shell 里的 `HTTPS_PROXY`（曾是 `127.0.0.1:1590`）是**坏的**，外网一律 `CONNECT 502`。工具的 session 一律 `trust_env=False`，只看上面的候选表。用户换代理端口就在**设置页「网络」分组**改，别改代码。
 

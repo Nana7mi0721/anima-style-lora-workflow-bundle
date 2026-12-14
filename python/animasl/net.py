@@ -602,6 +602,14 @@ def download(s: requests.Session, url: str, dest: Path, retries: int = 4,
                     if ok:
                         return True, size
                 r.raise_for_status()
+                cl_hdr = r.headers.get("Content-Length") if hasattr(r, "headers") else None
+                ce_hdr = r.headers.get("Content-Encoding") if hasattr(r, "headers") else None
+                expected_len = None
+                if cl_hdr and not ce_hdr:
+                    try:
+                        expected_len = int(cl_hdr)
+                    except (TypeError, ValueError):
+                        expected_len = None
                 total = 0
                 with open(tmp, "wb") as fh:
                     for block in r.iter_content(chunk):
@@ -610,6 +618,8 @@ def download(s: requests.Session, url: str, dest: Path, retries: int = 4,
                             total += len(block)
             if total == 0:
                 raise RuntimeError("empty body")
+            if expected_len is not None and expected_len > 0 and total < expected_len:
+                raise RuntimeError(f"truncated download ({total} < {expected_len} bytes)")
             tmp.replace(dest)
             return True, total
         except Exception as exc:

@@ -25,6 +25,7 @@ marks the `wash` stage stale.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -35,7 +36,7 @@ from . import config as cfgmod
 from . import manifest
 from . import state as pstate
 from .progress import emit as progress_emit
-from .curate import move_excluded, probe_image, write_csv
+from .curate import _match_name, _name_tokens, move_excluded, probe_image, write_csv
 
 ML_DIR = Path(__file__).resolve().parent / "ml"
 TEXTDET = ML_DIR / "textdet.py"
@@ -229,14 +230,14 @@ def cmd_text_rollback(ds, names: str = "", apply: bool = False, work_set=None) -
         print(f"[rollback] 没有 {backup_dir} —— 这个数据集没跑过 text --apply（或备份已被删）")
         return {"count": 0, "restored": 0}
 
-    wanted = [n.strip() for n in names.split(",") if n.strip()] if names else []
+    tokens = _name_tokens(names) if names else []
     # 工作集优先：桶布局下 images/ 是空的，只认它会让回滚一个备份都对不上
     files = ds.work_images(work_set) or ds.raw_images()
 
     def _match(img: Path) -> bool:
-        if not wanted:
+        if not tokens:
             return True
-        return any(w in (img.name, img.stem) for w in wanted)
+        return _match_name(img.name, tokens)
 
     todo: list[tuple[Path, Path]] = []
     for bak in sorted(backup_dir.iterdir()):
@@ -272,7 +273,8 @@ def cmd_text_rollback(ds, names: str = "", apply: bool = False, work_set=None) -
 def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: int = 6,
              device: str = "", classes: str = "text,onomatopoeia", limit: int = 0,
              detect_only: bool = False, inpaint_only: bool = False,
-             keep_masks: bool | None = None, work_set=None) -> dict:
+             keep_masks: bool | None = None, work_set=None,
+             masks_tag: str = "") -> dict:
     ds.ensure_dirs()
     cfg = ds.cfg
     rules = dict(rules_over or {})
@@ -293,9 +295,23 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
     layout_ckpt = cfgmod.find_model(cfg, "layout")
     inpaint_ckpt = cfgmod.find_model(cfg, "inpaint")
     cache_dir = cfgmod.runtime_dir() / "ml_cache"
-    masks_dir = ds.pipe_dir / "masks"
+    clean_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(masks_tag or "").strip()).strip("._-")
+    masks_dir = (ds.pipe_dir / "masks" / clean_tag) if clean_tag else (ds.pipe_dir / "masks")
     backup_dir = ds.pipe_dir / "orig_text"
     masks_dir.mkdir(parents=True, exist_ok=True)
+    meta_file = masks_dir / "_run_meta.json"
+    if meta_file.is_file() and not inpaint_only:
+        try:
+            prev_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if (prev_meta.get("thresholds") != thresholds
+                    or prev_meta.get("classes") != classes):
+                print(
+                    f"[text] ⚠️ {masks_dir.name}/ 上一轮元数据不同"
+                    f"（旧 thresholds={prev_meta.get('thresholds')}, classes={prev_meta.get('classes')}；"
+                    f"本次将覆盖。要隔离不同阈值轮次请传 --masks-tag / masksTag）"
+                )
+        except Exception:
+            pass
     detect_args = ["--thresholds", thresholds, "--classes", classes, "--dilate", str(dilate)]
     if detect_only:
         detect_args.append("--save-overlay")
@@ -338,7 +354,7 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
         m = meta.get(f.name, {})
         row = {"file": f.name, "width": info["width"], "height": info["height"],
                "detections": 0, "text_area_ratio": "", "decision": "keep", "patched": 0,
-               "verify_ratio": "", "filtered": 0, "seconds": "", "notes": ""}
+               "verify_ratio": "", "filtered": 0, "censor_bar": 0, "seconds": "", "notes": ""}
         rows.append(row)
         files_by_id[rid] = (f, info, m)
         row_by_id[rid] = row
@@ -391,8 +407,13 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
                 print(f"[text] detect {pos}/{len(detect_ids)} {f.name} 失败：{str(detail)[:90]}")
                 continue
             ratio = float(res.get("text_area_ratio") or 0.0)
-            row["detections"] = len(res.get("detections") or [])
+            dets = res.get("detections") or []
+            cb_n = sum(1 for d in dets if isinstance(d, dict) and d.get("filtered") == "suspected-censor-bar")
+            row["detections"] = len(dets)
             row["filtered"] = int(res.get("filtered_detections") or 0)
+            row["censor_bar"] = cb_n
+            if cb_n:
+                row["notes"] = (row["notes"] + f"|censor-bar-skipped({cb_n})").strip("|")
             row["text_area_ratio"] = f"{ratio:.4f}"
             row["seconds"] = res.get("seconds", "")
             decision = "keep"
@@ -512,6 +533,19 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
                                       "decided_by": "rule"}))
 
     write_csv(ds.pipe_dir / "text_report.csv", rows)
+    _write_json(meta_file, {
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "thresholds": thresholds,
+        "classes": classes,
+        "dilate": int(dilate),
+        "warn_ratio": warn,
+        "drop_ratio": drop,
+        "patch_min_ratio": patch_min,
+        "detect_only": bool(detect_only),
+        "inpaint_only": bool(inpaint_only),
+        "masks_tag": clean_tag,
+        "count": len(rows),
+    })
     if apply and drops:
         n = move_excluded(ds, drops)
         print(f"[text] 剔除 {n} 张（文字占比 > {drop:.0%}）-> {ds.excluded_dir / 'text'}/")
@@ -524,9 +558,23 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
             print("[text] 已修补图片 -> wash/review/config 标记为 stale（caption 描述的是修补前的图）")
 
     kept = len(rows) - len(drops)
+    cb_imgs = [r["file"] for r in rows if r.get("censor_bar")]
     print(f"[text] 完成：{len(rows)} 张，keep {kept - patched}，patch {patched}，"
           f"drop {len(drops)}，小字保留 {small}，失败 {failed}；报告 {ds.pipe_dir / 'text_report.csv'}"
           f"{'' if apply else '（dry-run：加 --apply 才写盘）'}")
+    if small and patch_min > 0.001:
+        print(f"[text] ⚠️ 口径提示：有 {small} 张图检出小面积文字（≤{patch_min:.0%}，未达默认修补阈值），"
+              f"因此未计入 patch。切勿仅凭 patch=0 误判为“无需修补”！")
+        print("         差分/小拟声词场景如需清理小字，请用 patchSmall:true（建议先 detectOnly:true + "
+              "patchSmall:true 看拼图确认，并考虑 dilate:12~16 吃掉描边）。")
+    elif patch_min <= 0.001 and dilate <= 6 and (patched or detect_only):
+        print("         提示：小字/拟声词带白色描边时 dilate=6 可能留白边，如复核见白块可调至 dilate=12~16。")
+    if cb_imgs:
+        print(f"[text] ℹ️ 已自动跳过疑似审查条（censor bar）的检测 {len(cb_imgs)} 张："
+              + "、".join(cb_imgs[:8]) + (" …" if len(cb_imgs) > 8 else "")
+              + "（建议在 contact sheet 里确认）")
+    if patched:
+        print("         提示：原图已修改，下一步派视觉子代理看图前请重跑 thumbs（或核对 thumbs 时间戳 > 原图 mtime）。")
     backup_used = cfgmod.dir_bytes(backup_dir)
     if backup_used:
         # 唯一会与图片本体同量级的东西：修补是破坏性的，所以每张被修补的图都留了一份原图。

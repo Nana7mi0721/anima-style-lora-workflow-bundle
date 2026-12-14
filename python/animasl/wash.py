@@ -125,6 +125,8 @@ DEFAULT_RULES: dict = {
         #   —— 裸 fate 不存在；映射成 IP 系列名后会被 category=3 的"IP 永不添加"规则丢掉（正解）
         "erect nipples": "nipples",
         #   —— danbooru 没有 erect nipples / hard nipples 这种标签；保留可见特征本身
+        "onomatopoeia": "sound effects",
+        #   —— danbooru 现行形为 sound_effects（mikaze #14）
     },
     "alias_extra": [],          # [{from:..., to:...}] per-dataset additions
     "drop_parent_when_child": True,
@@ -167,13 +169,17 @@ DEFAULT_RULES: dict = {
         "wide shot", "dutch angle", "profile", "head out of frame", "feet out of frame",
         "foreground", "depth of field", "blurry background", "backlighting", "silhouette",
     ],
-    # 水印区（槽位 7，指南 §8.1/§11.1）：**有固定像素对应**的一族。是否写由图像状态决定——
-    # 去字工具把水印修补掉了就不再写（决策树第一支「能在图像层去掉就去掉，比标出来更好」）。
+    # 水印区（槽位 7，指南 §8.1/§11.1）：**仅含画师/站点标识类**（修补后可随图丢弃）。
+    # mikaze #3：画面元素类文字标签（speech bubble / sound effects / thought bubble / text focus）
+    # 必须与水印标识解耦——patched 只说明文字被修过，不代表气泡或拟声词没了，绝不能无条件整族删！
     "watermark_tags": [
         "watermark", "sample watermark", "blue watermark", "red watermark", "color watermark",
         "signature", "logo", "artist logo", "artist name", "web address",
         "twitter username", "pixiv username", "patreon username", "skeb username",
-        "fanbox username", "speech bubble", "sound effects", "text focus",
+        "fanbox username",
+    ],
+    "scene_text_tags": [
+        "speech bubble", "thought bubble", "sound effects", "text focus",
     ],
     "people_tags": ["1girl", "2girls", "3girls", "4girls", "5girls", "6+girls", "1boy", "2boys",
                     "3boys", "4boys", "5boys", "6+boys", "solo", "multiple girls", "multiple boys",
@@ -256,6 +262,14 @@ DEFAULT_RULES: dict = {
     # 指南 §3.1：实测成品是纯标签串，混排自然语言「可选，非默认」。要保留来源 caption 里
     # 的散文尾巴（空间布局/光照方向/材质氛围）就在这里改 true。
     "keep_natural_language": False,
+    # 评级词是否丢弃（默认 False 保留；若 Anima Tagger 产出的 explicit/nsfw/safe/sensitive 不需要，
+    # 可在 wash_rules.json 设 true 或传 --drop-rating）
+    "drop_rating_tags": False,
+    # 项目级容忍白名单（mignon E1/E2）：用户已拍板放行的 verify / preflight 项
+    # 如 ["too-many-tags", "conflict-hair-length"]，不每轮重复刷屏
+    "ignore_issues": [],
+    # 本地/pawchive 源天然无 A 源时可设 true，免得每轮 wash 亮 A=none 告警让人脱敏
+    "ignore_a_none_warning": False,
 }
 
 
@@ -372,6 +386,10 @@ def normalize_tag(tag: str) -> str:
     low = t.lower()
     if low in _SYMBOL_TAGS or (low and _SYMBOL_RX.fullmatch(low)):
         return low                     # 纯符号标签：标点与下划线都别动
+    if low.startswith("@"):
+        # mignon D1 根因：触发词（如 @mignon_doujin）绝不能把下划线替换成空格，
+        # 否则 wash 会生成 `@mignon doujin` 导致触发词隐形分裂！
+        return _WS.sub(" ", t.strip(".,;:")).lower()
     t = t.strip(".,;:")
     t = t.replace("_", " ")
     t = _WS.sub(" ", t)
@@ -540,7 +558,7 @@ def classify(tag: str, td, rules: dict) -> int:
         return 1                               # §8.3 关系标签同归槽位 1（须在 framing/sex 之前）
     if tag in rules["framing_tags"]:
         return 6
-    if tag in rules["watermark_tags"]:
+    if tag in rules["watermark_tags"] or tag in (rules.get("scene_text_tags") or ()):
         return 7
     if tag in rules["descriptor_whitelist"]:
         return 5 if any(k in tag for k in ("light", "tone", "shadow", "contrast", "highlight",
@@ -658,6 +676,13 @@ def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
                 tag = target
         if tag in rules["drop_exact"] or is_negative(tag, rules, td):
             dropped.append({"tag": tag, "why": "banned"})
+            return
+        if rules.get("drop_rating_tags") and tag in (rules.get("rating_tags") or ()):
+            dropped.append({"tag": tag, "why": "rating-tag"})
+            return
+        # kanzarin C2：过滤 AutoTagger 产出的坏符号（如 `:<=`），白名单表情和词典收录符号不受影响
+        if _SYMBOL_RX.fullmatch(tag) and tag not in _SYMBOL_TAGS and (td is None or lookup_key(tag) not in td):
+            dropped.append({"tag": tag, "why": "malformed-symbol"})
             return
         tag = downgrade_color(tag, rules)
         if td is not None:
@@ -801,7 +826,9 @@ def validate(line: str, rules: dict, tag_count: int, td=None) -> list[str]:
         issues.append("leading-comma")
     if "  " in line:
         issues.append("double-space")
-    if re.search(r"\w_\w", line.replace("score_", "")):
+    # 剥掉首位 `@trigger` 再查下划线，避免 `@mignon_doujin` 这类合法下划线触发词误报 underscore-form
+    body_for_us = re.sub(r"^@\S+(?:\s*,\s*|$)", "", line)
+    if re.search(r"\w_\w", body_for_us.replace("score_", "")):
         issues.append("underscore-form")
     if tag_count < int(rules.get("min_tags", 20)):
         issues.append(f"too-few-tags({tag_count})")
@@ -830,7 +857,8 @@ _ERROR_ISSUES = (
     "multi-line", "uppercase", "leading-comma", "double-space", "underscore-form",
     "too-few-tags", "too-many-tags", "banned-tag",
     "bom", "trailing-newline", "trailing-punctuation", "banned-residue",
-    "missing-caption", "trigger-not-first", "trigger-twice", "watermark-residue",
+    "missing-caption", "trigger-not-first", "trigger-twice", "trigger-has-space",
+    "watermark-residue",
 )
 
 
@@ -1047,8 +1075,13 @@ def audit_caption(text: str, rules: dict, td=None, patched: bool = False) -> lis
             continue
         if t in rules.get("category_keep", ()) or t in rules.get("descriptor_whitelist", ()):
             continue
+        if t in (rules.get("scene_text_tags") or ()):
+            continue                       # 画面文字元素（speech bubble / sound effects）永不当水印残留
         if t in rules.get("watermark_tags", ()) and not patched:
             continue                       # 未修补的图，水印区标签是**要求写**的（§8.1）
+        if rules.get("drop_rating_tags") and t in (rules.get("rating_tags") or ()):
+            residue.append(f"{t}(rating-tag)")
+            continue
         if t in rules.get("drop_exact", ()):
             residue.append(t)
             continue
@@ -1316,16 +1349,23 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
     # 沉默降级是真实使用里最伤的一条（小叶子miv 复盘：「插件原生 wash 在无源场景
     # 几乎什么都没做却照样报 ok」）。所以这里**不看 include_images**：处理 00_raw
     # 也一样要喊出来。判据从「≥50%」放宽到「有任何一张」——一张没源也是信息。
-    if total and none_n:
+    if total and none_n and not rules.get("ignore_a_none_warning"):
         pct = none_n / total
-        lead = "!" if pct >= 0.5 else "注"
+        src_kinds = {str(r.get("source") or "").lower() for r in meta.values() if r.get("source")}
+        non_booru_only = bool(src_kinds) and src_kinds <= {"pawchive", "import"}
+        lead = "注" if non_booru_only else ("!" if pct >= 0.5 else "注")
         print(f"[wash] {lead} {none_n}/{total} 张没有图源标签（A=none）——这些图的 wash 只做了"
               f"「格式化 + 压父标签」，规则里那些『丢画师/IP/质量词』的分支没东西可丢。")
         if pct >= 0.5:
-            print("        补 A 源两条路：① `enrich`（按文件 md5 反查 danbooru 原帖；"
-                  "文件名是 `<pixiv_id>_p<页>` 时还会用 pixiv_id 兜一次）"
-                  "\n                      ② `fetch --source danbooru --tags <画师名>` 抓该画师帖再 import"
-                  "（标签靠 md5 匹配回来）。两条都建议在 `text` 之前做。")
+            if non_booru_only:
+                print("        当前数据来源为 pawchive/本地导入，天然无 booru 标签（enrich 命中率通常仅 0~8%）："
+                      "建议直接走自动打标器（Anima Tagger）或视觉复核，不必反复重跑 enrich；"
+                      "如不想每轮提示可在 wash_rules.json 设 ignore_a_none_warning=true。")
+            else:
+                print("        补 A 源两条路：① `enrich`（按文件 md5 反查 danbooru 原帖；"
+                      "文件名是 `<pixiv_id>_p<页>` 时还会用 pixiv_id 兜一次）"
+                      "\n                      ② `fetch --source danbooru --tags <画师名>` 抓该画师帖再 import"
+                      "（标签靠 md5 匹配回来）。两条都建议在 `text` 之前做。")
     if diff_rows:
         print("[wash] 与上一版的差异：" + state.diff_line(ds, diff_rows, prev_snap)
               + "（详见 _pipeline/wash_diff.csv）")
@@ -1521,13 +1561,20 @@ def _batch_targets(ds, names: str) -> list[str]:
 
 
 def cmd_set_caption(ds, name: str = "", add: str = "", remove: str = "", set_text: str = "",
-                    trigger: str = "", apply: bool = False, names: str = "") -> dict:
+                    trigger: str = "", apply: bool = False, names: str = "",
+                    raw: bool = False) -> dict:
     """增量修 caption —— 不再需要外面写 _trim2.py / _add_vision.py。
 
     三种用法可以叠加：
-      --add "hat, sitting"    补标签（照样过 wash 规则：别名/蕴含/排序/词典闸门）
+      --add "hat, sitting"    补标签
       --remove "gloves"       删标签（并记进 per_image.json：重跑 wash 不会复活它）
-      --set "@x, 1girl, …"    整条替换（先按 caption 解析，再走同一条规则链）
+      --set "@x, 1girl, …"    整条替换
+
+    两种模式：
+      默认（raw=False）：过完整 wash 规则链（别名/蕴含/七槽位排序/词典闸门），若规则链
+                         额外变动了非本次增删的标签会醒目告警；
+      --raw（raw=True）：纯文本手术模式，仅按字面增删/替换标签并保触发词置首，**不重跑**
+                         wash 规则链（mignon A3：避免改一张图误毁整批人工核对标签）。
 
     批量：`names` 给 `0001,0002` / `0001-0012` / `0001*`，**一次 load、一次 save**，
     避免逐张调用把 `per_image.json` 写坏（g4ku 复盘 5.1 #7）。
@@ -1568,7 +1615,7 @@ def cmd_set_caption(ds, name: str = "", add: str = "", remove: str = "", set_tex
     for one in targets:
         try:
             results.append(_set_caption_one(ds, one, add, remove, set_text, trigger,
-                                            rules, td, st, apply, batch))
+                                            rules, td, st, apply, batch, raw=raw))
         except SystemExit as exc:
             print(f"  ! 跳过 {one}：{exc}")
             results.append({"file": one, "error": str(exc), "applied": False})
@@ -1589,8 +1636,30 @@ def cmd_set_caption(ds, name: str = "", add: str = "", remove: str = "", set_tex
             "applied": bool(apply and good)}
 
 
+def _raw_caption_edit(tags: list[str], extra: list[str], trigger: str) -> list[str]:
+    """纯文本编辑：只合并/去重并保证触发词置首，不走 wash 的丢弃/蕴含/颜色降级链。"""
+    trig = (trigger if trigger.startswith("@") else "@" + trigger) if trigger else ""
+    trig_cmp = trig.lstrip("@").lower() if trig else ""
+    seen: set[str] = set()
+    body: list[str] = []
+    for t in list(tags) + list(extra):
+        tok = _WS.sub(" ", str(t).strip())
+        if not tok:
+            continue
+        if trig_cmp and tok.lstrip("@").lower() == trig_cmp:
+            continue
+        key = tok.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        body.append(tok)
+    if trig:
+        return [trig] + body
+    return body
+
+
 def _set_caption_one(ds, name: str, add: str, remove: str, set_text: str, trigger: str,
-                     rules, td, st, apply: bool, quiet: bool) -> dict:
+                     rules, td, st, apply: bool, quiet: bool, raw: bool = False) -> dict:
     target = state.resolve_name(ds, name)
     hit, where = state.locate(ds, target)
     if hit is None:
@@ -1603,6 +1672,8 @@ def _set_caption_one(ds, name: str, add: str, remove: str, set_text: str, trigge
         old = txt.read_text(encoding="utf-8", errors="replace")
     elif st.caption(hit.name):
         old = st.caption(hit.name)
+    orig_tags, _ = parse_caption(old)
+    orig_content_count = len([t for t in orig_tags if not t.strip().startswith("@")])
     tags, nlp = parse_caption(old)
     if set_text.strip():
         tags, nlp = parse_caption(set_text)
@@ -1620,25 +1691,48 @@ def _set_caption_one(ds, name: str, add: str, remove: str, set_text: str, trigge
     if extra and not quiet:
         print(f"[fix-caption] {hit.name}：补 {len(extra)} 个（{', '.join(extra)}）")
     rep: dict = {}
-    # 本轮删掉的 + 以前删过的，都不许被蕴含规则补回来：用户删 multicolored hair 之后，
-    # 再跑 fix-caption 或 wash，都不能因为"双发色 → multicolored hair"把它塞回来。
-    blocked = gone | {normalize_tag(t) for t in st.manual_removed(hit.name)}
-    merged = wash_tags(tags + extra, rules, td, trigger, rep, manual_removed=blocked)
-    line = assemble(merged, nlp, rules)
-    issues = validate(line, rules, rep.get("tag_count", 0), td)
-    print(f"[fix-caption] {hit.name}（{where}）  {len(tags)} -> {rep.get('tag_count', 0)} 个标签")
+    if raw:
+        merged = _raw_caption_edit(tags, extra, trigger)
+        line = assemble(merged, nlp, rules)
+        side_dropped: list[str] = []
+        side_added: list[str] = []
+    else:
+        # 本轮删掉的 + 以前删过的，都不许被蕴含规则补回来：用户删 multicolored hair 之后，
+        # 再跑 fix-caption 或 wash，都不能因为"双发色 → multicolored hair"把它塞回来。
+        blocked = gone | {normalize_tag(t) for t in st.manual_removed(hit.name)}
+        pre_set = {normalize_tag(t) for t in tags if not t.strip().startswith("@") and normalize_tag(t)}
+        add_set = {normalize_tag(t) for t in extra if normalize_tag(t)}
+        merged = wash_tags(tags + extra, rules, td, trigger, rep, manual_removed=blocked)
+        line = assemble(merged, nlp, rules)
+        post_set = {normalize_tag(t) for t in merged if not t.strip().startswith("@") and normalize_tag(t)}
+        side_dropped = sorted(pre_set - post_set - gone)
+        side_added = sorted(post_set - pre_set - add_set)
+    # mikaze #5：直接按最终落盘 line 统计实际内容标签数（不含 @trigger），
+    # 不再混用「删后含触发词的 len(tags)」与内部 rep['tag_count']
+    final_tags = [t.strip() for t in line.split(",") if t.strip()]
+    final_content_count = len([t for t in final_tags if not t.startswith("@")])
+    issues = validate(line, rules, final_content_count, td)
+    mode_tag = " [raw]" if raw else ""
+    print(f"[fix-caption]{mode_tag} {hit.name}（{where}）  {orig_content_count} -> {final_content_count} 个内容标签")
+    if side_dropped or side_added:
+        bits = []
+        if side_dropped:
+            bits.append(f"额外丢弃 {len(side_dropped)} 个({', '.join(side_dropped[:5])}{'…' if len(side_dropped) > 5 else ''})")
+        if side_added:
+            bits.append(f"额外蕴含新增 {len(side_added)} 个({', '.join(side_added[:5])}{'…' if len(side_added) > 5 else ''})")
+        print(f"  ⚠️ wash 规则链附带改动：{'；'.join(bits)}（如只想纯文本增删不重洗，请加 raw:true / --raw）")
     print(f"  旧：{old.strip()[:200] or '(空)'}")
     print(f"  新：{line[:200]}")
     if issues:
         print(f"  ! 形态约束：{'|'.join(issues)}")
     if not apply:
-        return {"file": hit.name, "old": old, "before": len(tags),
-                "after": rep.get("tag_count", 0), "issues": len(issues),
-                "applied": False, "caption": line}
+        return {"file": hit.name, "old": old, "before": orig_content_count,
+                "after": final_content_count, "issues": len(issues),
+                "applied": False, "caption": line, "raw": raw}
     # 快照在 cmd_set_caption 里按 targets 统一做（这里再复制会把单张操作变成整库备份）
     txt.write_text(line, encoding="utf-8", newline="\n")
-    st.record(hit.name, caption=line, caption_source="fix-caption",
-              tag_count=rep.get("tag_count", 0), history={"what": "fix-caption"})
+    st.record(hit.name, caption=line, caption_source="fix-caption-raw" if raw else "fix-caption",
+              tag_count=final_content_count, history={"what": "fix-caption", "raw": raw})
     if drop:
         st.note_manual_removed(hit.name, drop)
     if extra:
@@ -1655,9 +1749,9 @@ def _set_caption_one(ds, name: str, add: str, remove: str, set_text: str, trigge
             if not quiet:
                 print(f"[fix-caption] {hit.name}：--add 命中人工删除名单，已放行 "
                       + ", ".join(release))
-    return {"file": hit.name, "old": old, "before": len(tags),
-            "after": rep.get("tag_count", 0), "issues": len(issues),
-            "applied": True, "caption": line}
+    return {"file": hit.name, "old": old, "before": orig_content_count,
+            "after": final_content_count, "issues": len(issues),
+            "applied": True, "caption": line, "raw": raw}
 
 
 def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
@@ -1676,7 +1770,12 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
     rows: list[dict] = []
     unknown_all: dict[str, int] = {}
     residue_all: dict[str, int] = {}
+    suppressed_all: dict[str, int] = {}
     mark_tags = {normalize_tag(t) for t in rules.get("mark_tags", ())}
+    rating_keep = set() if rules.get("drop_rating_tags") else {
+        normalize_tag(t) for t in (rules.get("rating_tags") or ())
+    }
+    ignore_issues = {str(x).strip() for x in (rules.get("ignore_issues") or ()) if str(x).strip()}
     for f in files:
         txt = f.with_suffix(".txt")
         text = txt.read_text(encoding="utf-8", errors="replace") if txt.exists() else ""
@@ -1685,6 +1784,13 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
                           len([t for t in tags if not t.startswith("@")]), td)
         if not text:
             issues.append("missing-caption")
+        # mignon D1：校验触发词不能含空格（含空格会导致训练器隐形分裂成两个触发词）
+        if text:
+            first_tok = tags[0].strip() if tags else ""
+            if (trigger and any(ch.isspace() for ch in trigger)) or (
+                first_tok.startswith("@") and any(ch.isspace() for ch in first_tok)
+            ):
+                issues.append(f"trigger-has-space({first_tok or trigger})")
         if text and trigger:
             body = text.strip()
             if not body.startswith(trigger):
@@ -1702,7 +1808,8 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
         for t in tags:
             tt = normalize_tag(t)
             if td is not None and lookup_key(tt) not in td and \
-                    tt not in rules["descriptor_whitelist"] and not tt.startswith("@"):
+                    tt not in rules["descriptor_whitelist"] and \
+                    tt not in rating_keep and not tt.startswith("@"):
                 unknown_all[tt] = unknown_all.get(tt, 0) + 1
         # 水印区残留（§8.1）：像素已被去字工具补掉、caption 里却还写着 watermark/signature
         # 一类 —— 这是幻觉，属于硬约束。
@@ -1711,9 +1818,18 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
             if hit:
                 issues.append("watermark-residue(" + ",".join(hit[:3]) + ")")
         issues = list(dict.fromkeys(issues))
+        if ignore_issues:
+            kept_issues: list[str] = []
+            for iss in issues:
+                base_name = iss.split("(")[0]
+                if base_name in ignore_issues or iss in ignore_issues:
+                    suppressed_all[base_name] = suppressed_all.get(base_name, 0) + 1
+                else:
+                    kept_issues.append(iss)
+            issues = kept_issues
         errs = [i for i in issues if issue_severity(i) == "error"]
         warns = [i for i in issues if issue_severity(i) == "warn"]
-        rows.append({"file": f.name, "tags": len(tags),
+        rows.append({"file": f.name, "tags": len([t for t in tags if not t.startswith("@")]),
                      "severity": "error" if errs else "warn" if warns else "ok",
                      "issues": "|".join(issues),
                      "errors": "|".join(errs), "warns": "|".join(warns)})
@@ -1725,6 +1841,9 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
     print(f"[verify] {len(rows)} 个 caption：违反硬约束 {n_err}（error），"
           f"提示 {n_warn}（warn）"
           + (f"；触发词 {trigger}" if trigger else "（数据集无触发词，跳过触发词检查）"))
+    if suppressed_all:
+        sup = ", ".join(f"{k}×{v}" for k, v in sorted(suppressed_all.items(), key=lambda kv: (-kv[1], kv[0])))
+        print(f"[verify] 已按项目 wash_rules.json ignore_issues 忽略：{sup}")
     for key, label in (("errors", "error"), ("warns", "warn")):
         kinds = _kind_counts(rows, key)
         if kinds:

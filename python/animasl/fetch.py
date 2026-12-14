@@ -86,14 +86,85 @@ def _limit_session(s: Any, url: str) -> None:
             pass
 
 
+def _has_image_magic(head: bytes) -> bool:
+    """Quick magic-byte check for common image formats."""
+    return (
+        head.startswith(b"\xff\xd8\xff")                      # JPEG
+        or head.startswith(b"\x89PNG\r\n\x1a\n")              # PNG
+        or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+        or head.startswith((b"GIF87a", b"GIF89a", b"BM"))
+        or (len(head) >= 12 and head[4:8] == b"ftyp")         # AVIF/HEIF
+    )
+
+
+def validate_image_file(path: Path, strict_non_image: bool = True) -> tuple[bool, int, int, str]:
+    """Decode-verify a downloaded image to catch truncated/corrupt files early (kanzarin A5/B7).
+
+    Returns ``(ok, width, height, error)``.  Uses ``LOAD_TRUNCATED_IMAGES = False``
+    so 8192-byte half-downloaded JPEGs/PNGs fail immediately at fetch time instead
+    of crashing downstream in `families`.
+    """
+    if not path.is_file():
+        return False, 0, 0, "file-missing"
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        return False, 0, 0, f"stat-error: {exc}"
+    if size <= 0:
+        return False, 0, 0, "empty-file"
+    try:
+        head = path.read_bytes()[:16]
+    except OSError as exc:
+        return False, 0, 0, f"read-error: {exc}"
+    if not strict_non_image and not _has_image_magic(head):
+        return True, 0, 0, ""
+    try:
+        from PIL import Image, ImageFile
+        prev_trunc = ImageFile.LOAD_TRUNCATED_IMAGES
+        ImageFile.LOAD_TRUNCATED_IMAGES = False
+        try:
+            with Image.open(path) as im:
+                w, h = im.size
+                im.load()
+            if w <= 0 or h <= 0:
+                return False, 0, 0, f"invalid-dimensions({w}x{h})"
+            return True, int(w), int(h), ""
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = prev_trunc
+    except ImportError:
+        return True, 0, 0, ""
+    except Exception as exc:
+        return False, 0, 0, f"{type(exc).__name__}: {exc}"
+
+
+def _download_verified(s: Any, url: str, dest: Path,
+                       referer: str = "") -> tuple[bool, int, int, int, str]:
+    """Download one image and verify pixel decodability; retries once if truncated."""
+    for attempt in range(2):
+        try:
+            if referer:
+                good, size = net.download_with_referer(s, url, dest, referer=referer)
+            else:
+                good, size = net.download(s, url, dest)
+        except Exception as exc:
+            return False, 0, 0, 0, str(exc)[:160]
+        if not good:
+            return False, 0, 0, 0, "download-failed"
+        ok_img, w, h, err = validate_image_file(dest, strict_non_image=True)
+        if ok_img:
+            return True, size, w, h, ""
+        # Truncated/corrupt file: remove bad bytes and retry once cleanly
+        dest.unlink(missing_ok=True)
+        if attempt == 1:
+            print(f"    ! {dest.name}: 图片损坏/截断已丢弃（{err[:100]}）")
+            return False, 0, 0, 0, f"corrupt-image:{err[:120]}"
+    return False, 0, 0, 0, "corrupt-image"
+
+
 def _download_job(s: Any, url: str, dest: Path,
                   referer: str = "") -> tuple[bool, int]:
-    try:
-        if referer:
-            return net.download_with_referer(s, url, dest, referer=referer)
-        return net.download(s, url, dest)
-    except Exception:
-        return False, 0
+    good, size, _w, _h, _err = _download_verified(s, url, dest, referer=referer)
+    return good, size
 
 
 # --------------------------------------------------------------------------
@@ -464,13 +535,18 @@ def fetch_yandere(cfg, ds, tags: str, limit: int, dry_run: bool = False,
     if not dry_run and rows:
         results = _parallel_map(
             cfg,
-            lambda row: _download_job(s, row["url"], ds.raw_dir / row["filename"]),
+            lambda row: _download_verified(s, row["url"], ds.raw_dir / row["filename"]),
             rows,
             on_done=lambda done, total: progress_emit(done, total, "fetch"),
         )
-        for idx, (row, (good, size)) in enumerate(zip(rows, results), 1):
-            row["status"] = "ok" if good else "failed"
+        for idx, (row, (good, size, w, h, err)) in enumerate(zip(rows, results), 1):
+            row["status"] = "ok" if good else ("corrupt" if err.startswith("corrupt-image") else "failed")
+            if err and not good:
+                row["reason"] = err
             row["bytes"] = size or row["bytes"]
+            if w and h:
+                row["width"] = w
+                row["height"] = h
             ok, fail = (ok + 1, fail) if good else (ok, fail + 1)
             if idx % 25 == 0 or idx == len(keep):
                 print(f"  [{idx}/{len(keep)}] ok={ok} failed={fail}")
@@ -572,14 +648,19 @@ def fetch_danbooru(cfg, ds, tags: str, limit: int, dry_run: bool = False) -> dic
     if downloads and not dry_run:
         results = _parallel_map(
             cfg,
-            lambda job: _download_job(s, job[1], ds.raw_dir / job[0]["filename"],
-                                      referer=job[2]),
+            lambda job: _download_verified(s, job[1], ds.raw_dir / job[0]["filename"],
+                                           referer=job[2]),
             downloads,
             on_done=lambda done, total: progress_emit(done, total, "fetch"),
         )
-        for (row, _url, _referer), (good, size) in zip(downloads, results):
-            row["status"] = "ok" if good else "failed"
+        for (row, _url, _referer), (good, size, w, h, err) in zip(downloads, results):
+            row["status"] = "ok" if good else ("corrupt" if err.startswith("corrupt-image") else "failed")
+            if err and not good:
+                row["reason"] = err
             row["bytes"] = size or row["bytes"]
+            if w and h:
+                row["width"] = w
+                row["height"] = h
             ok, fail = (ok + 1, fail) if good else (ok, fail + 1)
     for idx, _row in enumerate(rows, 1):
         if dry_run and (idx % 25 == 0 or idx == len(rows)):
@@ -825,16 +906,20 @@ def _paw_fail_row(post: dict, item: dict, reason: str) -> dict:
 
 
 def _paw_http_post(s, ds, post: dict, plan: list[dict]) -> list[dict]:
-    """直连 `n{node}.pawchive.pw`（老路径；有些机器上这个 CDN 已经全挂）。"""
+    """直连 `n{node}.pawchive.pw`（需代理 + 自报非浏览器 UA，fanbox 单图帖首选通道）。"""
     rows: list[dict] = []
     for item in plan:
-        good, size = net.download(s, item["url"], ds.raw_dir / item["filename"])
+        dest = ds.raw_dir / item["filename"]
+        good, size, w, h, err = _download_verified(s, item["url"], dest)
         row = _paw_row(post, item)
-        row["status"] = "ok" if good else "failed"
+        row["status"] = "ok" if good else ("corrupt" if err.startswith("corrupt-image") else "failed")
         row["bytes"] = size
+        if w and h:
+            row["width"] = w
+            row["height"] = h
         row["archive"] = {"mode": "http"}
         if not good:
-            row["reason"] = "cdn-failed"
+            row["reason"] = err or "cdn-failed"
         rows.append(row)
     return rows
 
@@ -878,9 +963,18 @@ def _paw_zip_post(s, ds, post: dict, plan: list[dict]) -> list[dict]:
         tmp = dest.with_suffix(dest.suffix + ".part")
         tmp.write_bytes(data)
         tmp.replace(dest)
+        ok_img, w, h, err = validate_image_file(dest, strict_non_image=False)
+        if not ok_img:
+            dest.unlink(missing_ok=True)
+            print(f"      ! {base}: ZIP 内图片损坏/截断已丢弃（{err[:90]}）")
+            rows.append(_paw_fail_row(post, item, f"corrupt-image:{err[:80]}"))
+            continue
         row = _paw_row(post, item)
         row["status"] = "ok"
         row["bytes"] = len(data)
+        if w and h:
+            row["width"] = w
+            row["height"] = h
         row["archive"] = {"mode": "zip",
                           "zip": os.path.basename(str(att.get("name") or "")),
                           "entry": ent["name"], "crc": ent["crc"]}
@@ -1046,7 +1140,8 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
     if zip_posts:
         print(f"  ZIP 通道：{zip_posts} 帖（直连 CDN 拿不到图，改用帖子附件 ZIP + Range 局部读）")
     if rows and not any(r.get("tags") for r in rows):
-        print("  ! pawchive 帖子没有标签（它不是 booru）——这个源的打标要靠 enrich + 看图")
+        print("  ! pawchive 帖子没有 booru 标签（enrich 命中率通常仅 0~8%）——"
+              "请直接按自动打标器（Anima Tagger）或视觉复核路线推进，不必反复重跑 enrich")
     return {"rows": rows, "kept": len(posts), "dropped": 0, "ok": ok, "failed": fail,
             "covers_skipped": covers_skipped, "archives": archives,
             "archive_mode": mode, "zip_posts": zip_posts}
@@ -1135,9 +1230,15 @@ def fetch_exhentai(cfg, ds, gallery: str, limit: int = 0, dry_run: bool = False,
         if dry_run:
             row["status"] = "planned"
         else:
-            good, size = net.download(s, url, ds.raw_dir / fname, expected=None)
-            row["status"] = "ok" if good else "failed"
+            dest = ds.raw_dir / fname
+            good, size, w, h, err = _download_verified(s, url, dest)
+            row["status"] = "ok" if good else ("corrupt" if err.startswith("corrupt-image") else "failed")
+            if err and not good:
+                row["reason"] = err
             row["bytes"] = size
+            if w and h:
+                row["width"] = w
+                row["height"] = h
             ok, fail = (ok + 1, fail) if good else (ok, fail + 1)
             time.sleep(1.0)
         rows.append(row)

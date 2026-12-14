@@ -73,11 +73,24 @@ class Manifest:
         self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # -- stage bookkeeping ---------------------------------------------
-    def set_stage(self, stage: str, status: str, **info: Any) -> None:
+    def set_stage(self, stage: str, status: str, force: bool = False, **info: Any) -> None:
+        """Record stage status.
+
+        Monotonic rule (mikaze #8): once a stage is `done`, a subsequent dry-run
+        (`preview`) must NOT downgrade it back to `preview` (which makes status
+        look like the stage never applied).  Keep `done` and record
+        `last_preview_at` instead; only `invalidate_from()` / `stale` / `failed`
+        / explicit `force=True` moves a stage out of `done`.
+        """
         rec = self.data.setdefault("stages", {}).get(stage, {})
+        prev_status = rec.get("status")
         rec.update(info)
-        rec["status"] = status
-        rec["at"] = _now()
+        if prev_status == "done" and status == "preview" and not force:
+            rec["status"] = "done"
+            rec["last_preview_at"] = _now()
+        else:
+            rec["status"] = status
+            rec["at"] = _now()
         self.data["stages"][stage] = rec
 
     def stage(self, stage: str) -> dict:

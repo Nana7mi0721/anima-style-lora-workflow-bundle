@@ -139,10 +139,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--work-set", default="", help="只处理这些图桶（逗号分隔）；默认自动发现")
     sp.add_argument("--keep-masks", action="store_true",
                     help="修补后保留掩膜（默认清掉本次用过的；失败的掩膜始终保留）")
+    sp.add_argument("--masks-tag", default="",
+                    help="可选的掩膜轮次子目录名（如 t015），隔离不同阈值轮次避免互相覆盖")
     _apply(sp)
 
     sp = add("text-rollback", "把 text 阶段修补过的图从 orig_text/ 恢复成修补前（撤销不可逆的误检修补）")
-    sp.add_argument("--names", default="", help="只恢复这些图（名字或编号，逗号分隔）；省略则全部对得上的")
+    sp.add_argument("--names", default="",
+                    help="只恢复这些图（支持 0001,0002 / 0001-0012 / 0001*）；省略则全部对得上的")
     _apply(sp)
 
     sp = add("rename", "重排编号为 0001…（下载后、洗标前；认图桶，桶内就地重排）")
@@ -156,6 +159,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--phash-distance", type=int, default=6, help="同图判重的 pHash 汉明距离")
     sp.add_argument("--ssim", type=float, default=0.995, help="同图判重的 SSIM 阈值")
     sp.add_argument("--corr", type=float, default=0.85, help="跨源同族合并的灰度相关系数阈值")
+    sp.add_argument("--base-repeats", type=int, default=0,
+                    help="显式指定 √k 加权基数 C（0=自动，大数据集 ≥100 张有差分时自动抬升下限防退化为全 1）")
+    sp.add_argument("--split-corr", type=float, default=0.0,
+                    help="声明家族内二次子聚类阈值（如 0.40 拆分一帖多画；0=fanbox 自动按 0.40 拆分，<0 关闭）")
     sp.add_argument("--rebuild", action="store_true",
                     help="忽略已有 families.json，重新分组")
     _apply(sp)
@@ -171,6 +178,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--drop-marks", action="store_true",
                     help="外部标识整族（watermark/signature/artist name/…）当 banned 丢；"
                          "只适用于已经去过签名的图（clean/ 那种桶）")
+    sp.add_argument("--drop-rating", action="store_true",
+                    help="丢弃评级词（safe/sensitive/questionable/explicit/nsfw/general）；默认按约定保留")
     sp.add_argument("--prefer", default="", choices=["", "A", "C", "a", "c"],
                     help="并集里同一冲突族出现多个取值时留哪一侧：A=图源标签 C=既有 caption")
     sp.add_argument("--min-tags", type=int, default=0, help="少于这么多标签记 too-few-tags")
@@ -187,14 +196,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--trigger", default="", help="覆盖触发词（默认取 manifest.trigger）")
     _apply(sp)
 
-    sp = add("fix-caption", "增量修 caption（补/删/整条替换）；单张 --name，批量 --names")
+    sp = add("fix-caption", "增量修 caption（默认过 wash 规则链；加 --raw 仅做纯文本增删不重洗）")
     sp.add_argument("--name", default="", help="单张：图片名或编号（0001 / 0001.jpg / 旧文件名）")
     sp.add_argument("--names", default="",
                     help="批量：0001,0002 / 0001-0012 / 0001*（一次 load 一次 save）")
-    sp.add_argument("--add", default="", help="补标签，逗号分隔；照样过 wash 规则")
+    sp.add_argument("--add", default="", help="补标签，逗号分隔")
     sp.add_argument("--remove", default="", help="删标签，逗号分隔；记入人工删除名单，重跑 wash 不复活")
     sp.add_argument("--set", default="", help="整条替换成这段 caption")
     sp.add_argument("--trigger", default="")
+    sp.add_argument("--raw", action="store_true",
+                    help="纯文本增删模式：只按字面增删/替换标签并保触发词置首，不重跑 wash 规则链（避免清掉人工核对的标签）")
     _apply(sp)
 
     sp = add("verify", "校验全部 caption 是否违反硬约束")
@@ -234,10 +245,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--name", default="")
     sp.add_argument("--kind", default="style", choices=sorted(makecfg.KINDS))
     sp.add_argument("--subdirs", default="", help="逗号分隔的子目录，可带 repeats：latest:3,before:1")
+    sp.add_argument("--repeats", default="", help="显式 per-桶 repeats，如 diff1:4,diff2:3,diff4:2（覆盖自动推算/families.json）")
     sp.add_argument("--dim", type=int, default=0)
     sp.add_argument("--lr", type=float, default=0.0)
     sp.add_argument("--epochs", type=int, default=0)
     sp.add_argument("--resolution", type=int, default=1280)
+    sp.add_argument("--min-bucket-reso", type=int, default=640, help="dataset.toml 的 min_bucket_reso（默认 640）")
+    sp.add_argument("--max-bucket-reso", type=int, default=0, help="dataset.toml 的 max_bucket_reso（0=跟随 resolution）")
+    sp.add_argument("--bucket-reso-steps", type=int, default=64, help="dataset.toml 的 bucket_reso_steps（默认 64，可设 16/32）")
     sp.add_argument("--batch", type=int, default=1)
     sp.add_argument("--grad-accum", type=int, default=1)
     sp.add_argument("--dataset-dir", default="")
@@ -688,8 +703,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "doctor":
-        _doctor(getattr(args, "home", None))
-        return 0
+        return _doctor(getattr(args, "home", None), proxies=bool(getattr(args, "proxies", False)))
 
     if cmd == "config":
         return _config_report(getattr(args, "home", None), bool(getattr(args, "json", False)))
@@ -736,6 +750,9 @@ def main(argv: list[str] | None = None) -> int:
         return _dict_check(ds.cfg, getattr(args, "tags", ""), getattr(args, "limit", 0), ds)
 
     if cmd == "init":
+        if args.trigger and any(ch.isspace() for ch in str(args.trigger).strip()):
+            print(f"[init] ⚠️ 触发词 {args.trigger!r} 含有空格！训练器按逗号切分后会导致 token 分裂，"
+                  f"强烈建议改为下划线形式（如 {str(args.trigger).strip().replace(' ', '_')}）")
         existing = ds.manifest_file.exists()
         if existing and not (args.force or args.reset):
             print(f"[init] manifest 已存在：{ds.manifest_file}")
@@ -857,8 +874,9 @@ def main(argv: list[str] | None = None) -> int:
                          device=args.device, classes=args.classes, limit=args.limit,
                          detect_only=args.detect_only, inpaint_only=args.inpaint_only,
                          keep_masks=True if args.keep_masks else None,
-                         work_set=_work_set(args))
-        _mark(ds, "text", _applied(args))
+                         work_set=_work_set(args),
+                         masks_tag=args.masks_tag)
+        _mark(ds, "text", _applied(args) and not args.detect_only)
         return 0
 
     if cmd == "text-rollback":
@@ -885,7 +903,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         fn(ds, apply=args.apply, work_set=_work_set(args),
            phash_distance=args.phash_distance, ssim=args.ssim, corr=args.corr,
-           rebuild=args.rebuild)
+           rebuild=args.rebuild, base_repeats=args.base_repeats,
+           split_corr=args.split_corr)
         _mark(ds, "families", _applied(args))
         return 0
 
@@ -896,6 +915,8 @@ def main(argv: list[str] | None = None) -> int:
             extra["min_tags"] = args.min_tags
         if args.max_tags:
             extra["max_tags"] = args.max_tags
+        if args.drop_rating:
+            extra["drop_rating_tags"] = True
         wash.cmd_wash(ds, apply=args.apply, trigger=args.trigger, rules_over=extra or None,
                       include_images=not args.no_images, refresh_source=args.refresh_source,
                       work_set=_work_set(args), refresh_booru=args.refresh_booru,
@@ -917,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "fix-caption":
         wash.cmd_set_caption(ds, args.name, add=args.add, remove=args.remove,
                              set_text=args.set, trigger=args.trigger, apply=args.apply,
-                             names=args.names)
+                             names=args.names, raw=args.raw)
         _mark(ds, "fix-caption", _applied(args))
         return 0
 
@@ -945,6 +966,8 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     clean.append(s)
             subdirs = clean
+        if getattr(args, "repeats", ""):
+            repeats.update(makecfg.parse_repeats_spec(args.repeats))
         m = manifest.ensure(ds)
         trigger = args.trigger or m.trigger
         makecfg.cmd_makecfg(ds, name=args.name or ds.name, trigger=trigger, kind=args.kind,
@@ -955,7 +978,10 @@ def main(argv: list[str] | None = None) -> int:
                             dataset_dir=args.dataset_dir or None, force=args.force,
                             dedup_mode=args.dedup_mode, phash_distance=args.phash_distance,
                             allow_out_of_band=args.allow_out_of_band,
-                            keep_backups=None if args.keep_backups < 0 else args.keep_backups)
+                            keep_backups=None if args.keep_backups < 0 else args.keep_backups,
+                            min_bucket_reso=args.min_bucket_reso,
+                            max_bucket_reso=args.max_bucket_reso,
+                            bucket_reso_steps=args.bucket_reso_steps)
         _mark(ds, "config", _applied(args))
         return 0
 
@@ -1125,15 +1151,73 @@ def _external_skill_report(cfg=None) -> list[str]:
     return lines
 
 
+def _probe_platform_machine(py: str, timeout: float = 5.0) -> tuple[bool, str]:
+    """Fast check for Windows Python 3.13 WMI/CIM hang in `platform.machine()` (mikaze #2)."""
+    try:
+        out = subprocess.run(
+            [py, "-c", "import platform; print(platform.machine())"],
+            capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+        )
+        line = (out.stdout or "").strip().splitlines()
+        if out.returncode == 0 and line:
+            return True, line[-1]
+        return False, (out.stderr or f"exit {out.returncode}").strip()[:120]
+    except subprocess.TimeoutExpired:
+        return False, f"TIMEOUT>{timeout:g}s"
+    except Exception as exc:
+        return False, str(exc)[:120]
+
+
+def _doctor_home_check(cfg) -> list[str]:
+    """Red-flag check when `home/datasets` has 0 datasets (mikaze #1)."""
+    ds_root = Path(cfg.datasets_dir)
+    if not ds_root.is_dir():
+        return [
+            f"  ⚠️ home 警告     {ds_root} 目录不存在（datasets=0）！",
+            f"                  当前 home={cfg.home}，可能是未设 ANIMASL_HOME 落到了用户目录。",
+            "                  修法：在 cordis.patch.yml 的 dsh-anima-style-lora.config.home 改为你的数据盘路径"
+            "（如 E:/LoRA_Train），或设环境变量 ANIMASL_HOME。",
+        ]
+    ds_dirs = [p for p in ds_root.iterdir() if p.is_dir() and not p.name.startswith(("_", "."))]
+    if not ds_dirs:
+        return [
+            f"  ⚠️ home 警告     {ds_root} 下 datasets 数为 0！",
+            f"                  当前 home={cfg.home}，若你的数据在 E:/LoRA_Train，请在 cordis.patch.yml "
+            "配置 config.home 或设置环境变量 ANIMASL_HOME。",
+        ]
+    return []
+
+
+def _doctor_empty_venv_check(cfg) -> list[str]:
+    """Detect the empty `.venv` trap (`uv run --no-sync` under anima_lora/, kanzarin D1)."""
+    lines: list[str] = []
+    for label, venv_py in (
+        ("anima_lora/.venv", Path(cfg.anima_lora_dir) / ".venv" / "Scripts" / "python.exe"),
+        ("runtime venv", cfgmod.runtime_dir() / "venv" / "Scripts" / "python.exe"),
+    ):
+        if venv_py.is_file() and not cfgmod.venv_has_package(str(venv_py), "torch") \
+                and not cfgmod.venv_has_package(str(venv_py), "requests"):
+            lines.append(
+                f"  ⚠️ 空 venv 陷阱  检测到 {label}（{venv_py}）几乎为空（无 torch/requests/.pth）——"
+                "常见于 `uv run --no-sync` 误建；请删除空 .venv 或写入 .pth 指向实际 site-packages"
+            )
+    return lines
+
+
 def _doctor(home: str | None = None, proxies: bool = False) -> int:
     cfg = cfgmod.Config.load(home=home)
     print(f"animasl {__import__('animasl').__version__}")
     print(f"  home            {cfg.home}")
+    for line in _doctor_home_check(cfg):
+        print(line)
     print(f"  bundle          {cfgmod.BUNDLE_ROOT}")
     print(f"  runtime         {cfgmod.runtime_dir()}")
     print(f"  数据集用 python  {cfgmod.find_python(cfg)}")
     ml_py = cfgmod.find_ml_python(cfg)
     print(f"  ML python       {ml_py}")
+    for line in _doctor_empty_venv_check(cfg):
+        print(line)
     for key, path in (("trainer", Path(cfg.trainer_dir) / "anima_train_network.py"),
                       ("anima_lora", Path(cfg.anima_lora_dir)),
                       ("koharu", Path(cfg.koharu_dir)),
@@ -1143,33 +1227,50 @@ def _doctor(home: str | None = None, proxies: bool = False) -> int:
     for which, label in (("layout", "rfdetr 文字检测"), ("inpaint", "lama 修补")):
         model = cfgmod.find_model(cfg, which)
         print(f"  {label:<13} {'OK ' if model else '缺失'} {model or ''}")
-    code = ("import torch, rfdetr;"
-            "from importlib.metadata import version;"
-            "print(torch.__version__, torch.cuda.is_available(), version('rfdetr'))")
-    try:
-        out = subprocess.run([ml_py, "-c", code], capture_output=True, text=True, timeout=180,
-                             encoding="utf-8", errors="replace")
-        ok = [l for l in (out.stdout or "").strip().splitlines() if l.strip()]
-        if ok:
-            print(f"  ML 依赖         {ok[-1]}")
-        else:
-            _ml_hint(ml_py, out.stderr or "")
-    except Exception as exc:
-        print(f"  ML 依赖         探测失败 {exc}")
+    wmi_ok, wmi_info = _probe_platform_machine(ml_py, timeout=5.0)
+    if not wmi_ok and wmi_info.startswith("TIMEOUT"):
+        print(f"  ⚠️ WMI 卡死告警  {ml_py} 的 platform.machine() 超时（{wmi_info}）！")
+        print("                  这不是显卡/驱动问题：Python 3.13 在 Windows 上经 WMI/CIM 查架构，"
+              "会导致 import torch 无限挂起。")
+        print("                  修法：textdet.py/inpaint.py 已内置绕过；如需全局修复，"
+              "可在该 venv 的 Lib/site-packages/sitecustomize.py 中覆写 platform.machine() 返回 'AMD64'。")
+    else:
+        if wmi_ok:
+            print(f"  platform 探测   OK  {wmi_info}")
+        code = ("import torch, rfdetr;"
+                "from importlib.metadata import version;"
+                "print(torch.__version__, torch.cuda.is_available(), version('rfdetr'))")
+        try:
+            out = subprocess.run([ml_py, "-c", code], capture_output=True, text=True, timeout=180,
+                                 encoding="utf-8", errors="replace")
+            ok = [l for l in (out.stdout or "").strip().splitlines() if l.strip()]
+            if ok:
+                print(f"  ML 依赖         {ok[-1]}")
+            else:
+                _ml_hint(ml_py, out.stderr or "")
+        except Exception as exc:
+            print(f"  ML 依赖         探测失败 {exc}")
     cands = cfg.get("proxy_candidates") or [""]
     print(f"  代理候选        直连 + {', '.join(cands[1:])}")
     print(f"  curl 兜底       {'可用 ' + net.CURL_BIN if net.curl_available() else '不可用（装 curl 或设 ANIMASL_CURL）'}"
           f"  UA={net.CURL_UA}")
+    reachable_proxies: list[str] = []
     for host in ("pawchive.pw", "yande.re", "danbooru.donmai.us"):
         url = f"https://{host}/"
         try:
             s = net.session(cfg, url, {})
             r = s.get(url, timeout=12)
+            via = net.proxy_label()
+            if via and via not in ("直连", "(未探测)") and via not in reachable_proxies:
+                reachable_proxies.append(via)
             extra = "（Cloudflare 挑战页，不算 API 不可用）" if net.looks_like_challenge(
                 r.status_code, r.text) else ""
-            print(f"  {host:<20} HTTP {r.status_code}  via {net.proxy_label()}{extra}")
+            print(f"  {host:<20} HTTP {r.status_code}  via {via}{extra}")
         except Exception as exc:
             print(f"  {host:<20} 不可达  {type(exc).__name__}: {str(exc)[:70]}")
+    print(f"  可用代理汇总    {', '.join(reachable_proxies) if reachable_proxies else '（本次探测均直连或未命中代理；如代理端口改了请调 proxy_candidates）'}")
+    print("  各源 UA 要求    pawchive/n1/n2/file: 需代理 + 自报非浏览器 UA（浏览器 UA 会 403）；"
+          "danbooru: 需代理 + curl 兜底且禁止浏览器 UA；yande.re: 直连/代理常规 UA；exhentai: 需代理 + 登录 cookies")
     if proxies:
         _proxy_matrix(cfg)
     try:

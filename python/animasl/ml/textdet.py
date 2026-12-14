@@ -59,6 +59,32 @@ from pathlib import Path
 
 warnings.filterwarnings("ignore")
 
+
+def _guard_win32_platform() -> None:
+    """Bypass Python 3.13's WMI/CIM platform.machine() hang on Windows (mikaze #2)."""
+    if sys.platform != "win32" or os.environ.get("ANIMASL_NO_PLATFORM_GUARD") == "1":
+        return
+    try:
+        import platform as _plat
+
+        arch = (
+            os.environ.get("PROCESSOR_ARCHITEW6432")
+            or os.environ.get("PROCESSOR_ARCHITECTURE")
+            or "AMD64"
+        )
+        if hasattr(_plat, "_wmi_query"):
+            def _no_wmi(*_a, **_k):
+                raise OSError("WMI query disabled by animasl platform guard")
+
+            _plat._wmi_query = _no_wmi  # type: ignore[attr-defined]
+        _orig_machine = _plat.machine
+        _plat.machine = lambda: arch or _orig_machine()
+    except Exception:
+        pass
+
+
+_guard_win32_platform()
+
 import numpy as np
 from PIL import Image, ImageDraw, ImageFile
 
@@ -439,6 +465,24 @@ def _false_positive_reason(region: np.ndarray, mask: np.ndarray,
     black = float((vals <= 10).mean())
     if std < std_thr and max(white, black) > 0.85 and fill > FP_FILL:
         return "suspected-censor-bar"
+    # Eroded-core check for pure black / white censor bars whose 1px segmentation boundary
+    # leaked anti-aliased skin/background pixels (mikaze #13). Thin text strokes vanish
+    # under 4-connected erosion, so real glyphs are unaffected.
+    if std_thr > 0 and fill > FP_FILL and int(mask.sum()) >= 160:
+        h, w = mask.shape
+        if h >= 5 and w >= 5:
+            core = (
+                mask[1:-1, 1:-1]
+                & mask[:-2, 1:-1] & mask[2:, 1:-1]
+                & mask[1:-1, :-2] & mask[1:-1, 2:]
+            )
+            if int(core.sum()) >= 64:
+                cvals = gray[1:-1, 1:-1][core]
+                cstd = float(cvals.std())
+                cwhite = float((cvals >= 240).mean())
+                cblack = float((cvals <= 20).mean())
+                if cstd < max(std_thr, 8.0) and max(cwhite, cblack) > 0.85:
+                    return "suspected-censor-bar"
     if _edge_density(gray, mask) < edge_thr:
         return "low-edge-density"
     return None

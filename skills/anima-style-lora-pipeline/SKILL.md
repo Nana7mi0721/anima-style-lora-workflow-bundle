@@ -46,11 +46,13 @@ anima_stage(stage:"families", dataset:"X")              # dry-run：只算不搬
 anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整族搬进去、删同族重复
 ```
 
-四步：①**声明家族**——yande.re 用 `parent_id` 链到根（同一棵 parent 树 = 一族）、pawchive 一个 `post_id` = 一族、没有元数据的图各自成族（`rename` 之后靠 `rename_map.csv` 的 `old_name` 找回原帖）。②**跨源合并**——同一族在 yande.re 与 pawchive 各有一份时，用 256×256 灰度去均值签名，`corr >= 0.85` 且分属不同声明家族就并成一族。③**同图去重**——同族内「同分辨率 + pHash ≤ 6 + SSIM ≥ `ssim`（默认 0.995）+ 三道局部差闸」判同一张，只留体积最大那份，**不传递**（A~B~C 不会把 A、C 压成一张，否则三张真差分会被压成一张），apply 时落选者连 `.txt` 进 `_excluded/duplicates-family/`。④**按族建桶**——桶名 `diff<k>`，`k` = 该族去重后的实际张数；`repeats = max(1, round(base/√k))`，`base = repeats_for(去重后总张数)`（<20→6、<50→3、<100→2、否则 1）。
+四步：①**声明家族 + 异质子聚类**——yande.re 用 `parent_id` 链到根（同一棵 parent 树 = 一族）；**Fanbox 帖常含多幅不同画作，不再盲目把整个 `post_id` 合并为一族**，`service=="fanbox"` 默认按 256×256 灰度相关系数 `>= 0.40` 自动拆分子族（其余源可用 `splitCorr:0.40` 开启，存在低相关异质帖时也会打印告警）；没有元数据的图各自成族。②**跨源合并**——同一族在 yande.re 与 pawchive 各有一份时，`corr >= 0.85` 且分属不同声明家族就并成一族。③**同图去重**——同族内「同分辨率 + pHash ≤ 6 + SSIM ≥ `ssim`（默认 0.995）+ 三道局部差闸」判同一张，只留体积最大那份，**不传递**，apply 时落选者连 `.txt` 进 `_excluded/duplicates-family/`。④**按族建桶**——桶名 `diff<k>`，`k` = 该族去重后的实际张数；`repeats = max(1, round(base/√k))`。当总张数 ≥ 100 且存在多图差分族时，默认 `repeats_for=1` 会让 `round(1/√k)` 全部退化成 1，引擎会**自动抬升基数 `base` 下限**（`min(8, max(4, ceil(√max_k)))`）以保留差分权重比例，亦可用 `baseRepeats` 显式指定基数 `C`。
 
-桶名就是 k 的好处：**一个桶里所有族的张数相同**，`makecfg` 一个桶只给一个 `repeats` 就够。算例：去重后 60 张 → `base=2`；某族 k=4 → `round(2/2)=1`；k=9 → `round(0.67)=1`；k=1（单图族）→ 2。k≥5 时 `round` 可能给 0，`max(1, …)` 兜住——**repeats=0 在训练里等于把这组丢了**。ruzhai 那批 283 张的分桶结果就是这样：`diff1 14 / diff2 116 / diff3 66 / diff4 32 / diff5 35 / diff6 6 / diff7 14`。
+桶名就是 k 的好处：**一个桶里所有族的张数相同**，`makecfg` 会直接读取 `_pipeline/families.json` 顶层的 `repeats` 键。若手工拆出 `diff1b`/`diff2b` 或增删桶导致键集不符，`makecfg` 会打印显式告警并按 `1/√k` 公式回退（绝不再误把 `subsets[-1]` 当 `core` 抬到 ×8）；亦可用 `makecfg` 的 `repeats:"diff1:4,diff2:3"` 或 `subdirs:"diff1:4,diff2:3"`（`subdirs` 可与 `stage:"makecfg"` 正常同传且优先级高于 `families.json`）精确覆盖。
 
-报告写两份，**dry-run 也写**（预演也要能看结论）：`_pipeline/families_report.csv`（`family, declared_sources, size_before, size_after, bucket, repeats, members`，人看）与 `_pipeline/families.json`（机器读，`rebuild:false` 时下次直接复用；改了分桶规则才传 `rebuild:true`）。先看 `size_before → size_after` 与 `bucket` 列，再决定要不要 apply。
+报告写两份，**dry-run 也写**（预演也要能看结论）：`_pipeline/families_report.csv`（`family, declared_sources, size_before, size_after, bucket, repeats, members`，人看）与 `_pipeline/families.json`（含顶层 `repeats` 键供 `makecfg` 读取，`rebuild:false` 时下次直接复用；改了分桶规则才传 `rebuild:true`）。先看 `size_before → size_after` 与 `bucket` 列，再决定要不要 apply。
+
+> **分桶搬迁或改分辨率后必清缓存清单**：把图从 `images/` 搬进 `diff*` 或调整分辨率后，务必清理旧缓存目录/文件：`images/latent_cache/`、`images/cache_text_encoder/`、`_pipeline/image_cache.sqlite`、`_pipeline/masks/`，避免训练器沿用旧路径/旧分辨率的缓存。
 
 ### 跨桶去重的指纹：认硬链接，不认重编码
 
@@ -129,12 +131,12 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | wash | `anima_stage(stage:"wash", dataset:"X", trigger:"@xxx")` → `apply:true` | 图桶里的 `*.txt` + raw_posts.jsonl（经 rename_map 的 `old_name` 回查） | 每个桶里的 `NNNN.txt` + wash_report.csv + review_todo.csv + wash_diff.csv + captions_prev/（留 1 代） | 覆盖 caption（**幂等**：同输入重跑结果一致）。默认不复活人工删掉的图源标签（`refreshBooru` / `refreshSource` 逐级放宽）；写盘前自动快照（内容没变就不新建，`keepSnapshots:0` 可完全不留）、写盘后出本次 vs 上次的差异 |
 | review-list | `anima_stage(stage:"review-list", dataset:"X")` | wash_report.csv | review_todo.csv | 覆盖清单 |
 | apply-review | `anima_stage(stage:"apply-review", dataset:"X", payload:"...json", apply:true)` | 视觉子代理的补标 JSON | 回填后的 caption | 覆盖这些图的 caption；触发词从 manifest 取（不会丢）；`item.remove` 里的标签进人工删除名单 |
-| fix-caption | `anima_stage(stage:"fix-caption", dataset:"X", name:"0007", add:"…", apply:true)` | `images/<stem>.txt` | 改好的 caption | **只动你点名的那一张**：`add` 补标签 / `remove` 删标签（并记进人工删除名单）/ `set` 整条替换，都要再过一遍洗标 + 形态校验 |
-| exclude | `anima_stage(stage:"exclude", dataset:"X", names:"0007,0012", reason:"user", apply:true)` | 图桶里的图 | 图+同名 txt 移到 `_excluded/<reason>/` + user_deleted.json | **淘汰专用**：`undo:true` 按账本搬回**原来的桶**、`missing:true` 把"账本里有、现在不在图桶里"的记成人工删除（事后补账）、无参数则列清单。别直接删文件 |
-| verify | `anima_stage(stage:"verify", dataset:"X")` / `online:true` | 图桶里的 `*.txt` | wash_verify.csv | 覆盖报告（**只读，不写 caption**，也没有 apply）。查形态 + 内容闸门 + **冲突族** + **水印区与修补状态一致性**；`sample:N` 等距抽查；`trigger:"@yyy"` 可覆盖 |
-| dict-check | `anima_stage(stage:"dict-check", dataset:"X")` / `tags:"a, b"` | caption 或显式标签 | 终端输出（不写盘） | 不存在时给**形近候选**或**同族高频标签**；被 danbooru 别名表能归一的会注明（`chinese_dress → qipao`） |
-| synonyms | `anima_stage(stage:"synonyms", apply:true)` | —（走网络） | `tag_aliases` 那份 json（41k 条，落盘一次） | 拉 danbooru **活跃别名表**；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 重拉）。**新机器/首次做打标前跑一次**，之后 `dict-check` 与 `wash` 就认得出 `chinese_dress`/`sofa`/`low_angle` 这类英文历史写法 |
-| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"before,latest,present")` | 图桶 + manifest | `train_configs/X/` 四件套 + **preflight.txt**（报告） | 覆盖已有配置（旧文件先改名成 `.bak<时分秒>` 备份，**按「代」清理、默认只留 1 代**；`force:true` 则不备份；`keepBackups:0` 完全不留）。**四件套逐文件比对内容，全同就不写盘**；`preflight.txt` 是报告，每次原地刷新、不备份不占代。**LR 超出该 rank 的建议区间直接报错**，除非 `allowOutOfBand:true`；自动发现图桶并按内容指纹跨桶去重 |
+| fix-caption | `anima_stage(stage:"fix-caption", dataset:"X", name:"0007", add:"…", apply:true)` | `<桶>/<stem>.txt` | 改好的 caption | **只动点名目标（支持批量 `names` 区间/通配）**：默认重跑 wash 规则链（若规则链额外改动了其他标签会醒目告警）；**若只想纯文本增删不重洗，传 `raw:true`** |
+| exclude | `anima_stage(stage:"exclude", dataset:"X", names:"0007,0012", reason:"user", apply:true)` | 图桶里的图 | 图+同名 txt 移到 `_excluded/<reason>/` + user_deleted.json | **淘汰专用**（`names` 支持区间 `0001-0012` / 通配 `0001*` / `@清单文件`）：`undo:true` 按账本搬回原桶、`missing:true` 给手删图补账、无参数列清单 |
+| verify | `anima_stage(stage:"verify", dataset:"X")` / `online:true` | 图桶里的 `*.txt` | wash_verify.csv | 覆盖报告（**只读**）。查形态 + 内容闸门 + **触发词位置与无空格校验** + **冲突族** + **水印区一致性**；支持 `wash_rules.json` 的 `ignore_issues` 项目级白名单 |
+| dict-check | `anima_stage(stage:"dict-check", dataset:"X")` / `tags:"a, b"` | caption 或显式标签 | 终端输出（不写盘） | 不存在时给**形近候选**或**同族高频标签**；被 danbooru 别名表能归一的会注明（`chinese_dress → qipao`、`onomatopoeia → sound effects`） |
+| synonyms | `anima_stage(stage:"synonyms", apply:true)` | —（走网络） | `tag_aliases` 那份 json（41k 条，落盘一次） | 拉 danbooru **活跃别名表**；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 重拉）。**新机器/首次做打标前跑一次** |
+| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 五件套 + **preflight.txt** | 支持显式 `subdirs:"name:repeats"`、`repeats:"diff1:4,diff2:3"` 与 `minBucketReso`/`maxBucketReso`/`bucketResoSteps` 三参。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶与 `families.json` 键集不符时告警并走 `1/√k` 公式 |
 
 顺序不是死板的：`text` 必须在 `rename` 前（rename 后文件名与 raw_posts.jsonl 的对应关系会断，text 报告就不好回溯）；`wash` 必须在 `rename` 后（caption 文件名跟新编号走）；`thumbs` 可以在 `screen` 前先跑一遍用于人工看；**`enrich` 要在 `text` 之前**（修补改像素 ⇒ md5 变了对不上原帖；local 图源没有 booru 标签时它是唯一的 A 源）。
 
@@ -142,7 +144,9 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 **yande.re 源别指望 `enrich`**：实测 ruzhai 的 205 张 yande 原图都带 md5，反查 danbooru 仍是 0 命中——两个站存的是各自那份字节，同一幅画在两边 md5 天然不同，`md5:<hex>` 查不到是必然。跨源找「同一张图」要用**视觉匹配**：`families` 的 256×256 灰度去均值签名，`corr >= 0.85` 才合并成同一族（同一张图重编码实测 corr 0.9925~1.0000，不同图 p95 分块差 90+，两类分得很开）；合并后再从有标签的那一侧借标签。
 
-**dry-run 不算完成**：没写盘的那一跑在 manifest 里记成 `preview`，`anima_status` 里显示 `▷`，`done=[…]` 里也不会出现它。看到 `▷` 就表示「报告看过了、还没落地」，下一步是带 `apply:true` 重跑同一阶段。`↻ stale` 表示上游改过（例如 `text` 修补了图），这条链上的洗标/配置都要重跑。
+**dry-run 不算完成，阶段标记只进不退**：没写盘的那一跑在 manifest 里记成 `preview`（`▷`）；**已 `done` 的阶段后续重跑 `detectOnly` / dry-run 不会再被倒退覆盖回 `preview`**（只更新 `last_preview_at`），只有显式 `invalidate` / `text-rollback` 才会标 `↻ stale`。
+
+> **关于旧交接误区的明确纠错**：① 插件配置生成脚本真实文件名是 `python/animasl/makecfg.py`（不是拼错的 `makcfg.py`），读写完全正常，不存在文件屏蔽；② `anima_stage(stage:"makecfg", subdirs:"diff1:4,diff2:3", ...)` 可正常同传且 `name:repeats` 优先级高于 `families.json`。
 
 ### 参数矩阵：哪些阶段不吃 apply（真实使用里靠试错才发现）
 
@@ -182,7 +186,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 另外两条会看图像状态与数据集统计：
 
-- **`watermark-removed-by-inpaint`**：这张图已被 `text` 阶段修补过 ⇒ 水印像素没了 ⇒ 槽位 7 的 `watermark`/`signature`/`logo` 不再写（指南 §8.1 决策树：能在图像层去掉就去掉）。没修补过的图照写——`watermark` 是**保留**类，不是 source noise。
+- **`watermark-removed-by-inpaint`**：这张图已被 `text` 阶段修补过 ⇒ 仅丢槽位 7 的**画师/站点标识类**（`watermark`/`signature`/`logo`/`artist name`/`* username`）；**`speech bubble` / `sound effects` 等真实画面文字元素已解耦，绝不会因为图被修补过就误删**。没修补过的图照写。
 - **`low-freq-character(n<4)`**：**默认不会出现**——本预设已按用户拍板取消角色名频率门槛（`wash.character_min_images = 0`，出现几次都保留）。指南 §8.2 建议设 4，若某天把配置改回 4 又看到这条理由，先确认是不是 `parse_caption`/来源标签把角色名拆开了，而不是直接调阈值。
 - **`character-name(由触发词承载)`**：只在数据集类型是 `character`（`init --kind character`）时出现——角色 LoRA 的身份由触发词承载，角色名 tag 整类不写（§5.2/§8.2）。`wash` 收尾会打印「目标类型 x；整类丢弃的词典 category」一行，看到它就别奇怪角色名为什么没了。
 - 散文尾巴默认不写（§3.1 纯标签串是实测成品形态），`wash` 会在结尾报「N 张 caption 里有散文尾巴未写入」。
@@ -198,21 +202,23 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 ## §3 推进纪律
 
-1. **每个阶段前**：`anima_status(dataset:"X")` 看数量与报告。若阶段已 done 且输入没变，不要重跑；输入变了（例如又 fetch 了一批）先 `anima_stage(stage:"init", ...)` 让 manifest 把后续阶段标失效，或直接重跑该阶段。
-2. **写盘前必须 dry-run**：不带 `apply` 跑一次，把清单读给用户（尤其 `dedup`/`screen` 的剔除清单、`fetch` 的下载清单）。用户点头后再 `apply:true`。
-2.1 **视觉复核分级，不要一图一代理**：快审默认一次给子代理 **4~6 张** 缩略图或 4×4 拼图（`text detectOnly:true` 会生成 `_pipeline/masks/contact_sheet_*.jpg`），逐图编号按统一槽位回答；只有 `A=none`、人数/关系冲突、高歧义图才单图精审。主代理仍然永不读图。
+1. **每个阶段前**：`anima_status(dataset:"X")` 看数量与报告。若阶段已 done 且输入没变，不要重跑；输入变了再重跑。**若发现图片数量无故减少，第一件事是问用户是不是手删了**（确认后用 `exclude missing:true` 补账），不要先当数据丢失排查。
+2. **写盘前必须 dry-run**：不带 `apply` 跑一次，把清单读给用户（尤其 `dedup`/`screen` 的剔除清单、`fetch` 的下载清单、`text detectOnly:true` 的拼图预览）。用户点头后再 `apply:true`。
+2.1 **看图前必验 `thumbs` 新鲜度，视觉复核分级**：任何 `text --apply` 或修图之后、派视觉子代理看图前，必须先确认 `_pipeline/thumbs/` 时间戳新于原图（否则先重跑 `thumbs`）。快审默认一次给子代理 **4~6 张** 缩略图或 4×4 拼图（`text detectOnly:true` 会生成 `_pipeline/masks/contact_sheet_*.jpg`），逐图编号按统一槽位回答；只有 `A=none`、人数/关系冲突、高歧义图才单图精审。主代理仍然永不读图。
+2.2 **标签与画面一一对应，不擅自改阈值**：发现画面与标签不符（如存在真实气泡/拟声词）默认应核对后补标，而不是无脑删标；`text` 面积阈值（8%/30%）、`dedup` SSIM 等阈值未经用户拍板绝不自行修改。
 3. **长阶段用 detach**：`fetch`（250 张原图 30~50MB/张）和 `text` 会跑很久，用 `anima_stage(..., detach:true)` 拿 runId，再 `anima_job(runId:"...")` 轮询；不要用 shell 后台跑（会被沙箱杀掉或丢日志）。
 4. **阶段之间不要跨**：不要一边 fetch 一边 rename；`rename_map.csv` 是后续所有阶段的对照基准。
 5. 任何异常先 `anima_doctor`，再决定是否重跑。
-6. **要改 caption 就用 `fix-caption`**，不要手工改 `images/*.txt` 后重跑 `wash`——`wash` 是整条重建的（默认虽不复活你删掉的标签，但你新加的东西它也不认识）。`fix-caption` 只动你点名的那一张，且改动会进 `per_image.json` 的账本。
-7. **第一次做打标前先 `synonyms --apply`**（一次就够，之后纯离线）：本地词典的 `other_names` 只有日文中文写法，英文历史写法（`chinese_dress`/`sofa`/`low_angle`/`hair_clip`/`gemstone`）它一条都认不出。拉完这张 41k 条的别名表，`dict-check` 会把它们标成「别名可归一」而不是「词典里没有」。
-8. **补标签前先 `dict-check`**：`anima_stage(stage:"dict-check", dataset:"X")` 会把你 caption 里**词典查不到**和 **post_count=0（danbooru 上不存在 ⇒ 幻觉标签，指南 §7.7 禁止写）**的标签逐条列出来。真实使用里出现过模型凭印象编标签、最后靠 verify 才发现的情况——这一步能提前拦住。
-9. **`anima_status` 现在会报 caption 健康度**（`tags min/avg/max`、缺 txt、孤立 txt、空 caption、<20 标签、>45 标签、触发词缺失/不在首位）**和图桶行**。低于下限的图多半是"洗完只剩触发词"，处置见上文；`图桶:` 那行告诉你数据实际躺在哪些目录（别默认是 `images/`）。
-10. **淘汰图用 `exclude`，不要直接删文件**：`exclude names:"0007" reason:"user" apply:true` 会把图+同名 txt 移进 `_excluded/`、记进 `user_deleted.json`（`wash` 因此不会复活它的标签）。删错了 `undo:true` 按账本搬回**原来的桶**；上一次跑批里手删的、工具不知道的，用 `missing:true` 补账。
-11. **每次写 caption 后看一眼 `wash_diff.csv`**：它是"本次 vs 上次"的逐张差异（新增/删除/清空），终端也会打印 `本次改动 N 张`。看到"清空"或大面积"删除"就先停下来问用户，别接着往下跑。
-12. **`wash` 报 `A=none` 占一半以上时，先补 A 源再谈洗标**：那条告警意味着这次 wash 只做了"格式化 + 压父标签"，没有 booru 权威标签可依据。修法是 `enrich`（md5 反查）或 `fetch --source danbooru --tags <画师名>`，**都要在 `text` 修补之前做**。
-13. **数据集涨得快先看 `anima_status` 的 `占用:` 行，别急着删**：`_pipeline/orig_text/`（修补前原图，可删但删了不能回退）与 `_pipeline/thumbs/`（缩略图，可再生）是唯二与图片同量级的东西；`_excluded/` 是移动不是复制。要清先跟用户确认，删 `thumbs/` 任何时候都安全。
-14. **想少留副产物就调 `hygiene`（设置页「空间与备份」），别自己删阶段产出**：`caption_snapshots` / `rename_snapshots` / `makecfg_backups` / `keep_masks` 四个键；用户抱怨"跑一次多一堆文件"时先看这几个值，或问他要不要 `keepSnapshots:0` / `keepBackups:0` 按次不留。
+6. **要改 caption 就用 `fix-caption`（注意默认重洗 vs `raw:true`）**：默认模式会重跑 wash 规则链（若规则链额外改动了其他标签会醒目告警）；**若只想纯文本增删标签、不动人工已核对的其他标签，务必加 `raw:true`**。不要手工改完 txt 再无脑重跑 `wash`。
+7. **第一次做打标前先 `synonyms --apply`**（一次就够，之后纯离线）：本地词典的 `other_names` 只有日文中文写法，英文历史写法（`chinese_dress`/`sofa`/`low_angle`/`hair_clip`/`onomatopoeia`）它一条都认不出。拉完这张 41k 条的别名表，`dict-check` 会把它们标成「别名可归一」而不是「词典里没有」。
+8. **补标签前先 `dict-check`**：`anima_stage(stage:"dict-check", dataset:"X")` 会把你 caption 里**词典查不到**和 **post_count=0（danbooru 上不存在 ⇒ 幻觉标签，指南 §7.7 禁止写）**的标签逐条列出来。
+9. **`anima_status` 健康度按内容标签（不含 `@trigger`）计数**，并分列含触发词最高值，与 `preflight` 口径完全统一；同时检查触发词是否含空格。
+10. **淘汰图用 `exclude`，不要直接删文件**：`exclude names:"0007-0012" reason:"user" apply:true`（支持逗号/区间/通配/`@清单`）会把图+同名 txt 移进 `_excluded/`、记进 `user_deleted.json`。删错了 `undo:true` 搬回原桶；手删补账用 `missing:true`。
+11. **每次写 caption 后看一眼 `wash_diff.csv`**：首次无基线会标注 `initial-no-baseline`（`before_tags=0` 不代表清空）；非首轮若出现"清空"或大面积"删除"先停下来问用户。
+12. **`wash` 报 `A=none` 时先看图源类型**：若是 pawchive / Fanbox / 纯 Pixiv 源，天然没有 booru 标签（`enrich` 命中率仅 0~8%），直接走自动打标器（Anima Tagger）+ 视觉复核即可，不必反复重跑 `enrich`（可在 `wash_rules.json` 配 `ignore_a_none_warning:true` 消噪）；若来源是 booru 却报 `A=none`，再查 `enrich` / `raw_posts.jsonl`。
+13. **项目级容忍白名单**：用户已拍板放行的项（如特定 `conflict-hair-length`、`too-many-tags`），写入 `_pipeline/wash_rules.json` 的 `"ignore_issues": [...]`，避免 `verify` 与 `makecfg preflight` 每轮重复刷屏。
+14. **分桶搬迁或改分辨率后必清缓存**：图片从 `images/` 搬进 `diff*` 后，`images/latent_cache/`、`images/cache_text_encoder/`、`_pipeline/image_cache.sqlite`、`_pipeline/masks/` 不会自动跟桶走，必须手动清理再开训。
+15. **数据集涨得快先看 `anima_status` 的 `占用:` 行，别急着删**；想少留副产物调 `hygiene`（设置页「空间与备份」）。
 
 ## §4 必须停下来问用户的点
 
@@ -232,6 +238,10 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 | 现象 | 处理 |
 |---|---|
+| `anima_status` 列出 0 个数据集 / 找不到 E 盘凭据 | 未设 `ANIMASL_HOME` 导致 `home` 回落到 `~/LoRA_Train`。先跑 `anima_doctor`（会红旗告警），在 `cordis.patch.yml` 修改 `dsh-anima-style-lora.config.home` 或设环境变量 `ANIMASL_HOME` |
+| `text` 阶段卡死 20 分钟、GPU 0%、零产出 | Windows Python 3.13 的 `platform.machine()` 走 WMI/CIM 查询卡死，导致 `import torch` 挂起（不是显卡/驱动问题）。`textdet.py`/`inpaint.py` 已内置绕过且 `anima_doctor` 会 5 秒超时探测；全局修复可在该 venv 的 `sitecustomize.py` 覆写 `platform.machine` |
+| daemon 崩 `ModuleNotFoundError: No module named 'psutil'` | `uv run --no-sync` 在 `anima_lora/` 根建了空 `.venv` 被优先命中。删掉空 `.venv`（或写 `.pth` 指向真实 site-packages）；插件与 `doctor` 现已检测并跳过空 `.venv` |
+| Git Bash 下 `taskkill /F /T /PID` 报错 | MSYS 把 `/F` 改写成路径。加前缀 `MSYS_NO_PATHCONV=1` 或改用 PowerShell `Stop-Process -Force` |
 | `anima_doctor` 的「ML 依赖」失败 | 文字检测/修补阶段要 torch+rfdetr，**bundle 里不带 venv**。放一个 `import torch, rfdetr` 都过的解释器到 `<home>/.animasl/venv`（doctor 会打印具体命令），或把设置项 `ml_python` 指过去。装在 bundle 目录里重装即丢 |
 | fetch 报代理错误 / ConnectionReset | 该源需要代理，在**设置页「网络」分组**改 `proxy_candidates`（或 bundle 的 `animasl.config.json`）；`prefer_proxy_hosts` 里的主机会优先走代理 |
 | danbooru 报 403 / `Just a moment...` / 只有单标签能查 | ① 多标签查询要凭据：设置页「凭据」分组填用户名 + API key；② 403 挑战页由 **curl 兜底**自动绕过（`requests` 直发 403 属正常）；③ 若日志显示 `proxy=直连` + `ConnectTimeout`，重跑一次 |

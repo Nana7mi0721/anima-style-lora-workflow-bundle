@@ -482,6 +482,7 @@ def caption_diff(ds, prev: Path | None, work_set=None, names=None,
         at = [t.strip() for t in a.split(",") if t.strip()]
         added = [t for t in at if t not in set(bt)]
         removed = [t for t in bt if t not in set(at)]
+        no_baseline = prev is None and before is None
         rows.append({
             "file": img.name,
             "bucket": ds.bucket_of(img),
@@ -489,14 +490,19 @@ def caption_diff(ds, prev: Path | None, work_set=None, names=None,
             "after_tags": len(at),
             "added": added,
             "removed": removed,
-            "status": "new" if not b else ("emptied" if not a else "changed"),
+            "status": (
+                "initial-no-baseline"
+                if (no_baseline and not b and a)
+                else ("new" if not b else ("emptied" if not a else "changed"))
+            ),
         })
     return rows
 
 
 def diff_line(ds, rows: list[dict], prev: Path | None) -> str:
     if prev is None:
-        return f"  逐图 diff       首版（没有上一版快照），本次写了 {len(rows)} 张"
+        return (f"  逐图 diff       首次无基线（没有上一版快照，before_tags=0 不代表清空），"
+                f"本次写了 {len(rows)} 张")
     add = sum(len(r["added"]) for r in rows)
     rem = sum(len(r["removed"]) for r in rows)
     return (f"  逐图 diff       与上一版快照比较：{len(rows)} 张有变化"
@@ -640,9 +646,11 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
     missing_txt = sorted(name for stem, name in imgs.items() if stem not in txts)
     orphan_txt = sorted(p.name for stem, p in txts.items() if stem not in imgs)
     counts: list[int] = []
+    total_token_counts: list[int] = []
     under: list[str] = []
     over: list[str] = []
     bad_trigger: list[str] = []
+    trigger_space: list[str] = []
     empty: list[str] = []
     duplicates: list[str] = []
     seen_text: dict[str, str] = {}
@@ -658,6 +666,7 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
             empty.append(path.name)
             continue
         tags = [t.strip() for t in body.split(",") if t.strip()]
+        total_token_counts.append(len(tags))
         # 触发词（`@xxx`）不算进标签数：指南 §3 与用户实测都按「不含触发词」计，
         # 早先算进去会恒定多报 1 个，45 上限附近全是假越界（g4ku 复盘 5.1 #2）。
         counted = [t for t in tags if not t.startswith("@")]
@@ -666,6 +675,8 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
             under.append(path.name)
         elif len(counted) > max_tags:
             over.append(path.name)
+        if tags and tags[0].startswith("@") and any(ch.isspace() for ch in tags[0]):
+            trigger_space.append(path.name)
         if trigger:
             if not body.startswith(trigger) or body.count(trigger) != 1:
                 bad_trigger.append(path.name)
@@ -686,9 +697,11 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
         "min_tags": min(counts) if counts else 0,
         "max_tags": max(counts) if counts else 0,
         "avg_tags": round(sum(counts) / len(counts), 1) if counts else 0.0,
+        "max_total_tokens": max(total_token_counts) if total_token_counts else 0,
         "under_min": under,
         "over_max": over,
         "trigger_not_first": bad_trigger,
+        "trigger_has_space": trigger_space,
         "duplicate_captions": duplicates,
     }
 
@@ -697,13 +710,16 @@ def health_lines(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45,
                  work_set=None) -> list[str]:
     """caption 健康度 → 给人看的几行。"""
     h = caption_health(ds, trigger=trigger, min_tags=min_tags, max_tags=max_tags, work_set=work_set)
+    tot_note = (f"；含触发词最高 {h['max_total_tokens']}"
+                if h.get("max_total_tokens", 0) > h.get("max_tags", 0) else "")
     out = [
         f"  caption 健康度  图 {h['images']} 张 / txt {h['captions']} 个"
-        f"　标签数 {h['min_tags']}~{h['max_tags']}（均 {h['avg_tags']}）",
+        f"　内容标签 {h['min_tags']}~{h['max_tags']}（均 {h['avg_tags']}，不含触发词{tot_note}）",
         f"                  低于 {min_tags}：{len(h['under_min'])}"
         f"　高于 {max_tags}：{len(h['over_max'])}"
         f"　空 caption：{len(h['empty'])}"
-        + (f"　触发词不在首位/重复：{len(h['trigger_not_first'])}" if trigger else ""),
+        + (f"　触发词不在首位/重复：{len(h['trigger_not_first'])}" if trigger else "")
+        + (f"　触发词含空格：{len(h['trigger_has_space'])}" if h.get("trigger_has_space") else ""),
     ]
     if h["buckets"]:
         desc = "　".join(f"{name} {row['images']}图/{row['captions']}txt" for name, row in h["buckets"].items())

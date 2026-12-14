@@ -122,7 +122,7 @@ anima_stage(stage:"screen", dataset:"X", apply:true) # 移入 _excluded/<reason>
 
 ### 视觉复核协议（硬约束）
 
-- **主代理永不读图**。看图前先 `anima_stage(stage:"thumbs", dataset:"X")` 生成 ≤1536px 缩略图；主代理只调度子代理，不直接读原图。
+- **主代理永不读图，且看图前必验 `thumbs` 新鲜度**。看图前先 `anima_stage(stage:"thumbs", dataset:"X")` 生成 ≤1536px 缩略图；**如果刚跑过 `text --apply` 或任何修图步骤，必须先确认缩略图时间戳新于原图（或重跑 `thumbs`）**，严禁让看图子代理拿着修补前的旧缩略图做判断（满屏旧文字会导致结论完全相反）。
 - **分级批量，不再一图一代理**（DSH 0.2.3 起支持多图上传/自动缩图与子代理附图）：
   - **快审（批量，默认）**：`screen` 的草图/古老复核、`text` 的误检复核、`review-list` 的常规补标，一次给子代理 **4~6 张** 缩略图或一张 4×4 拼图，按统一槽位逐图回答。拼图用 `text detectOnly:true` 自动生成的 `_pipeline/masks/contact_sheet_*.jpg`。
   - **精审（单图）**：仅对 `A=none`（没有 booru 权威标签）、人数/关系冲突、画面高歧义、或快审结论拿不准的图，才单独派一个子代理看一张图，避免把猜测带进 caption。
@@ -137,6 +137,9 @@ anima_stage(stage:"screen", dataset:"X", apply:true) # 移入 _excluded/<reason>
   4) 是否含角色设定表（多视角同一角色）
   5) 一句话依据（≤20 字）
   ```
+- **气泡/拟声词与画面一一对应（复核口径）**：
+  - 发现图和标签不符时，口径是**有气泡必须标 `speech bubble`、无气泡绝不能标**（不是一刀切删标签）；自动打标器常把粉色爱心、小拟声词误标成 `speech bubble`，建议对带 `speech bubble` 的图抽出来视觉复核。
+  - 词典里只有基础 `speech bubble` 与 `sound effects`（`onomatopoeia` 是旧别名，已自动归一为 `sound effects`），**没有** `white speech bubble` / `heart speech bubble`，只写词典存在的真实标签。
 - 判定"草图线稿"要能说出依据（大量未上色、辅助线可见、比例未修正）；说不出来就保留。
 
 #### 人数与关系必须看图（指南 §8.3）
@@ -157,21 +160,26 @@ anima_stage(stage:"screen", dataset:"X", apply:true) # 移入 _excluded/<reason>
 目标：去掉图里的**大段文字/对白/拟声词**，同时保留签名与画面本身。
 
 ```
-anima_stage(stage:"text", dataset:"X")                        # dry-run：只检测，出面积占比报告
-anima_stage(stage:"text", dataset:"X", apply:true)             # 检测 + LaMa 修补，覆盖原图
+anima_stage(stage:"text", dataset:"X", detectOnly:true)                  # 强制前置：只检测 + 出 4×4 拼图确认
+anima_stage(stage:"text", dataset:"X", detectOnly:true, patchSmall:true) # 小拟声词/差分场景预检
+anima_stage(stage:"text", dataset:"X", apply:true)                       # 确认拼图无误后再 LaMa 修补
 ```
 
 管线：**RF-DETR-Seg（mayocream koharu-layout-rfdetr-seg-2xl-1152）检测 → 掩膜膨胀 → LaMa-manga 修补**。模型是 koharu 自带的权重（`<koharu_dir>/store/hugging-face/models/`），插件直接复用，不需要启动 koharu。
 
+- **⚠️ 强制前置 `detectOnly:true` 预览拼图，禁止跳过预览直接全量 `apply`**：LaMa 修补不可逆，RF-DETR 可能把纯白/纯黑审查条（censor bar）或裸露皮肤误检为文字（插件已内置平坦色块与内芯防误杀过滤器并在 `text_report.csv` 的 `censor_bar` 列标出，但仍须在拼图里肉眼确认）。
+- **⚠️ `detectOnly` 默认口径 vs `patchSmall:true` 口径不同（极易误判）**：
+  - 默认策略只将文字占比 `> 8%` 判为 `patch`；当差分图/同人图满屏都是 `< 8%` 的小拟声词/吐槽小字时，默认 `detectOnly` 会报 `patch=0, drop=0, 小字保留 N`，**切勿据此以为“不用修补”**！
+  - 小字/拟声词场景如需清理，应先跑 `detectOnly:true` + `patchSmall:true` 看拼图效果；拟声词带白色描边时默认 `dilate:6` 易留白边，可征得用户同意后调至 `dilate:12~16`（不擅自改用户未拍板的阈值）。
+- **多轮不同阈值检测用 `masksTag` 隔离目录**：例如 `masksTag:"t015"` 与 `masksTag:"t008"` 分别落盘到 `_pipeline/masks/t015/` 与 `_pipeline/masks/t008/`（同时写入 `_run_meta.json`），避免低阈值误检轮覆盖可信结果。
 - 检测类别：`text` / `onomatopoeia` / `bubble` / `panel`；推荐阈值 text 0.25、onomatopoeia 0.2、bubble 0.5、panel 0.5。
 - **默认只把 text + onomatopoeia 计入修补掩膜**；`panel`（分格线）与 `bubble`（对白框）要看情况——整页漫画才需要，单张插画修补掉分格线会毁构图。
 - 面积占比决策（可调）：
   - `> 8%`（`text_warn_ratio`）→ 送修补；
   - `> 30%`（`text_drop_ratio`）→ 打印警告，交用户决定是否剔除（通常是漫画页/设定表）；
-  - 修补后要复检一次（修补区域是否留下糊斑）。
-- **大掩膜（占比 > 10%）不要硬修**（mignon 复盘实测）：LaMa 在掩膜盖住画面本体时（封面大标题、整块对白框压住人物）会把整片区域涂成一团糊，**且不可逆**。8%~30% 这段正好是危险区、`text` 默认会去修补它。正确做法：先 `text`（dry-run / `detectOnly`）看面积占比清单，把 **>10% 的图跳过修补**——`text-rollback` 还原原图，只补文字类标签（`english text` / `speech bubble` / `comic` / `multiple views` / `cover`…），把原画面保留下来。经验阈值一句话：**掩膜占比 >10% = 不修补，只补标签**。
-- **修补后 caption 必须重洗**：自动打标工具描述的是修补前的原图，文字相关的 tag/描述全部作废。流程上 `text` 排在 `rename`/`wash` 之前就是为了这个。
-- **修补是不可逆的，所以它留了退路**：apply 前把原图整份复制到 `_pipeline/orig_text/`（同一文件名只备份第一次，重复跑不叠加），跑完自报 `修补前原图备份 10.8M -> <dir>`。这是整个流程里唯一与图片同量级的副本 —— **`verify` 通过、确认不用回退之后可以整个删掉**，删了就只能从 danbooru 重下原始字节了。**要回退用 `text-rollback`**（`apply:true` 才写盘，`names` 指定某几张），恢复后 `wash` 及之后全部标 stale。
+  - 修补后要复检一次（修补区域是否留下糊斑），**且修补后看图前必须重跑 `thumbs`**。
+- **大掩膜（占比 > 10%）不要硬修**（mignon 复盘实测）：LaMa 在掩膜盖住画面本体时（封面大标题、整块对白框压住人物）会把整片区域涂成一团糊，**且不可逆**。8%~30% 这段正好是危险区、`text` 默认会去修补它。正确做法：先 `text`（dry-run / `detectOnly`）看面积占比清单，把 **>10% 的图跳过修补**——`text-rollback` 还原原图，只补文字类标签（`speech bubble` / `sound effects` / `comic` / `multiple views` / `cover`…），把原画面保留下来。经验阈值一句话：**掩膜占比 >10% = 不修补，只补标签**。
+- **修补是不可逆的，所以它留了退路**：apply 前把原图整份复制到 `_pipeline/orig_text/`（同一文件名只备份第一次，重复跑不叠加），跑完自报 `修补前原图备份 10.8M -> <dir>`。**要回退用 `text-rollback`**（`apply:true` 才写盘，`names` 支持 `0001,0002` / `0001-0012` / `0001*`），恢复后 `wash` 及之后全部标 stale。
 - **掩膜默认不留**：修补成功后 `text` 会把**本次真的用过的**掩膜删掉（失败/未修补的始终保留），跑完打印 `掩膜已清理 N 个（X）`。要留着事后 `--inpaint-only` 重跑就传 `keepMasks:true`；想让以后默认就留，改配置 `hygiene.keep_masks`（设置页「空间与备份」）。
 
 ### koharu 回退（半自动）
@@ -189,14 +197,16 @@ koharu 0.83.1 是 **GUI-only**（CLI 只有 `-h/-V`，旧的 `--port 7331 --head
 用 `fix-caption` 点名单张图增量修：
 
 ```
-anima_stage(stage:"fix-caption", dataset:"X", name:"0007", remove:"solo")                      # dry-run 看新旧对照
-anima_stage(stage:"fix-caption", dataset:"X", name:"0007", add:"multiple views", apply:true)   # 补一个标签
-anima_stage(stage:"fix-caption", dataset:"X", name:"0007", set:"@artist, 1girl, ...", apply:true)  # 整条替换
+anima_stage(stage:"fix-caption", dataset:"X", name:"0007", remove:"solo")                                 # dry-run 看新旧对照
+anima_stage(stage:"fix-caption", dataset:"X", name:"0007", add:"multiple views", apply:true)              # 默认：改完过 wash 规则链
+anima_stage(stage:"fix-caption", dataset:"X", names:"0001-0020", add:"speech bubble", raw:true, apply:true) # 纯文本增删（不重洗规则链！）
+anima_stage(stage:"fix-caption", dataset:"X", name:"0007", set:"@artist, 1girl, ...", apply:true)         # 整条替换
 ```
 
+- **⚠️ 默认模式 vs `raw:true` 模式**：默认会重跑整条 `wash` 规则链（可能按蕴含/禁用规则删掉或新增其他标签，发生额外变动时会打印警告）；**如果 caption 已经过人工逐张核对、你只想纯文本增删某几个词而不触发重洗，务必传 `raw:true`**！
 - 三个参数至少给一个；`set` 优先（给了它 `add`/`remove` 会被忽略）。
-- 改完仍会过一遍洗标 + 形态校验（§9 闸门）；`remove` 掉的标签会记进 `per_image.json` 的人工删除名单，**之后重跑 `wash` 也不会自己回来**。
-- 图名可以用 `0007`、`0007.jpg`、或重排前的旧文件名（会按 `per_image.json` 的 `old_names` 找）。
+- `remove` 掉的标签会记进 `per_image.json` 的人工删除名单，**之后重跑 `wash` 也不会自己回来**。
+- 图名可以用 `0007`、`0007.jpg`、重排前旧名，批量 `names` 支持 `0001,0002` / `0001-0012` / `0001*`。
 
 **补标签前先查词典**（这条是"模型编造标签"的根治手段）：
 

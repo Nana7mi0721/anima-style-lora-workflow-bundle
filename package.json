@@ -32,7 +32,7 @@
     "test:route:doctor": "node test/settings-route.mjs --doctor",
     "test:py": "python test/net-offline.py && python test/net-wo06-offline.py",
     "test:families": "python test/families-offline.py",
-    "test:fixes": "python test/curate-fixes-offline.py && python test/wash-fixes-offline.py && python test/net-fixes-offline.py",
+    "test:fixes": "python test/curate-fixes-offline.py && python test/wash-fixes-offline.py && python test/net-fixes-offline.py && python test/retro-fixes-offline.py",
     "test:textbatch": "python test/text-batch-offline.py",
     "test:textfp": "python test/text-fp-offline.py",
     "test:inpaint": "python test/inpaint-oom-offline.py",
@@ -47,8 +47,8 @@
     "test:pipeline": "python test/pipeline-offline.py"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.0-alpha.1",
-    "@deepseek-ai/dsh-tools": ">=0.2.3-alpha.2 <0.3.0"
+    "@deepseek-ai/cordis": "^4.2.0-alpha.1",
+    "@deepseek-ai/dsh-tools": ">=0.2.3-alpha.2 <0.4.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

@@ -154,7 +154,7 @@ for (const dir of ['clean', 'watermark', 'images', '00_raw', '_pipeline']) {
   mkdirSync(join(dsRoot, dir), { recursive: true })
 }
 writeFileSync(join(dsRoot, 'clean', '0001.png'), 'png')
-writeFileSync(join(dsRoot, 'clean', '0001.txt'), '@t, 1girl, solo')
+writeFileSync(join(dsRoot, 'clean', '0001.txt'), '@t, ' + Array.from({ length: 45 }, (_, i) => `tag${i}`).join(', '))
 writeFileSync(join(dsRoot, 'watermark', '0002.jpg'), 'jpg')
 writeFileSync(join(dsRoot, 'watermark', '0002.txt'), '@t, 1boy, watermark')
 writeFileSync(join(dsRoot, '00_raw', '149878653_p0.png'), 'png')
@@ -220,6 +220,8 @@ const statusText = statusTool.output.render({ dataset: 't' }, statusValue)
   .map((part) => part.text).join('\n')
 check(/图桶: clean 1图\/1caption/.test(statusText), `anima_status 渲染出图桶行（${JSON.stringify(statusText.split('\n')[1] ?? '')}）`)
 check(/caption 健康度/.test(statusText), 'anima_status 仍带 caption 健康度')
+check(/不含触发词/.test(statusText) && />45 标签 0/.test(statusText) && /含触发词最高 46/.test(statusText),
+  `anima_status 内容标签数不含 @trigger（45 内容 + 1 触发词 = 46 不误报 >45：${statusText.split('\n').find((l) => l.includes('caption 健康度')) ?? ''}）`)
 // 占用体检：数据 / _pipeline / _excluded 分开报（回答"会不会堆一堆冗余文件"）
 check(facts.disk && facts.disk.data > 0 && facts.disk.total >= facts.disk.data,
   `datasetFacts 汇总目录占用（data=${facts.disk?.data} total=${facts.disk?.total}）`)

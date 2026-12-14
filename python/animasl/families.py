@@ -403,9 +403,82 @@ def _dedup(files: list[Path], sigs: list, members: list[int],
     return kept, dropped
 
 
+def _intra_declared_split(files: list[Path], declared: list[str], sigs: list,
+                          meta: dict, renamed: dict, split_corr: float = 0.0
+                          ) -> tuple[list[str], list[str], list[str]]:
+    """对同属一个非 yande 声明家族（如 fanbox/pawchive 帖子）的图做相关性检查/二次子聚类。
+
+    kanzarin 复盘 A3/B5：一个 fanbox 帖常含多幅不同画作，按 post_id 当家族会把无关画作
+    硬合并进 diff8。
+      * `split_corr > 0`：按该阈值对所有非 yande 声明家族（len>=2）做连通分量二次拆分；
+      * `split_corr == 0`（默认自动）：对 service=="fanbox" 自动按 0.40 拆分，其余声明家族
+        仅做健康检查——若族内最低相关系数 < 0.40，给出明确警告提示加 --split-corr 0.40；
+      * `split_corr < 0`：完全关闭自动拆分。
+    """
+    out = list(declared)
+    split_notes: list[str] = []
+    warnings: list[str] = []
+    by_key: dict[str, list[int]] = {}
+    for i, key in enumerate(declared):
+        if key.startswith(("single:", "y:")):
+            continue
+        by_key.setdefault(key, []).append(i)
+
+    for key, idxs in sorted(by_key.items()):
+        if len(idxs) < 2:
+            continue
+        valid = [i for i in idxs if sigs[i] is not None]
+        if len(valid) < 2:
+            continue
+        services = {str(_row_for(files[i], meta, renamed).get("service") or "").lower()
+                    for i in idxs}
+        eff_thr = 0.0
+        if split_corr > 0:
+            eff_thr = float(split_corr)
+        elif split_corr == 0 and "fanbox" in services:
+            eff_thr = 0.40
+
+        mat = np.stack([sigs[i][0] for i in valid], axis=0)
+        sim = np.clip(mat @ mat.T, -1.0, 1.0)
+        m = len(valid)
+        tri = sim[np.triu_indices(m, k=1)]
+        min_corr = float(tri.min()) if tri.size else 1.0
+
+        if eff_thr > 0:
+            uf = _UF(m)
+            for a in range(m):
+                for b in range(a + 1, m):
+                    if float(sim[a, b]) >= eff_thr:
+                        uf.union(a, b)
+            comps: dict[int, list[int]] = {}
+            for pos, i in enumerate(valid):
+                comps.setdefault(uf.find(pos), []).append(i)
+            # 无签名的图单独挂出，不胡乱并入无关子族
+            invalid = [i for i in idxs if sigs[i] is None]
+            ordered_comps = sorted(comps.values(), key=lambda g: g[0])
+            if len(ordered_comps) > 1 or (ordered_comps and invalid):
+                for cid, members in enumerate(ordered_comps, 1):
+                    for i in members:
+                        out[i] = f"{key}#c{cid}"
+                for off, i in enumerate(invalid, len(ordered_comps) + 1):
+                    out[i] = f"{key}#c{off}"
+                sizes = "/".join(str(len(g)) for g in ordered_comps)
+                split_notes.append(
+                    f"{key}（{len(idxs)} 张，min_corr={min_corr:.2f}）-> "
+                    f"{len(ordered_comps)} 个子族（{sizes}，corr>={eff_thr:g}）"
+                )
+        elif min_corr < 0.40:
+            warnings.append(
+                f"声明家族 {key}（{len(idxs)} 张）内部最低相关系数 {min_corr:.2f} < 0.40，"
+                f"疑似一帖含多幅不同画作；建议加 --split-corr 0.40（splitCorr:0.40）拆分子族"
+            )
+    return out, split_notes, warnings
+
+
 def _walk(ds, files: list[Path], labels: list[str],
-          phash_distance: int, ssim: float, corr: float) -> list[dict]:
-    """算一遍：声明家族 + 跨源合并 + 同族去重。只读图，不动文件。"""
+          phash_distance: int, ssim: float, corr: float,
+          split_corr: float = 0.0) -> list[dict]:
+    """算一遍：声明家族 + 族内异质子聚类 + 跨源合并 + 同族去重。只读图，不动文件。"""
     meta = load_meta(ds)
     renamed = load_rename_map(ds)
     parents = _parent_map(meta)
@@ -417,6 +490,13 @@ def _walk(ds, files: list[Path], labels: list[str],
         sigs = _sign_table(files, cache=cache)
     finally:
         cache.close()
+    declared, split_notes, het_warnings = _intra_declared_split(
+        files, declared, sigs, meta, renamed, split_corr=split_corr
+    )
+    for note in split_notes:
+        print(f"  子聚类拆分：{note}")
+    for warn in het_warnings:
+        print(f"  ⚠️ {warn}")
     pairs = _vision_pairs(declared, sigs, corr)
     uf = _UF(len(files))
     first: dict[str, int] = {}
@@ -479,6 +559,11 @@ def _same_params(have: dict, want: dict) -> bool:
                 return False
         except (KeyError, TypeError, ValueError):
             return False
+    try:
+        if abs(float(have.get("split_corr", 0.0)) - float(want.get("split_corr", 0.0))) > 1e-9:
+            return False
+    except (TypeError, ValueError):
+        return False
     for key in ("phash_distance", "signature", "work_set"):
         if have.get(key) != want.get(key):
             return False
@@ -547,13 +632,31 @@ def _family_key(declared: list[str], used: set) -> str:
     return key
 
 
+def _effective_base_repeats(total_kept: int, max_k: int, base_repeats: int = 0) -> tuple[int, str]:
+    """计算 √k 加权基数；防止大数据集（≥100 张）base=1 时 round(1/√k) 全部退化成 1。"""
+    if not total_kept:
+        return 0, ""
+    if base_repeats and int(base_repeats) > 0:
+        return int(base_repeats), f"显式指定基数 base_repeats={int(base_repeats)}"
+    base = _base_repeats(total_kept)
+    if max_k >= 2 and base < 2:
+        lifted = min(8, max(4, math.ceil(math.sqrt(max_k))))
+        note = (f"数据量 {total_kept} 张时 repeats_for={base} 会令 round(1/√k) 全退化为 1；"
+                f"已自动抬升基数至 {lifted} 以保留差分权重比例（可用 --base-repeats C 自定义）")
+        return lifted, note
+    return base, ""
+
+
 def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
-            params: dict, apply: bool) -> dict:
+            params: dict, apply: bool, base_repeats: int = 0) -> dict:
     """分桶 + repeats + 写报告（+ apply 时真的搬文件）。"""
     total_before = len(files)
     total_kept = sum(len(p["kept"]) for p in plans)
     dups = sum(len(p["dropped"]) for p in plans)
-    base = _base_repeats(total_kept) if total_kept else 0
+    max_k = max((len(p["kept"]) for p in plans), default=0)
+    base, base_note = _effective_base_repeats(total_kept, max_k, base_repeats=base_repeats)
+    if base_note:
+        print(f"  ℹ️ {base_note}")
 
     used: set = set()
     orders = sorted(plans, key=lambda p: (-len(p["kept"]), (p["declared"] or [""])[0]))
@@ -642,6 +745,9 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
         return int(name[4:]) if name[4:].isdigit() else 0
 
     image_set = sorted(_rel(ds, files[i]) for plan in orders for i in plan["kept"])
+    bucket_repeats = {name: items[0]["repeats"]
+                      for name, items in sorted(by_bucket.items(),
+                                                key=lambda kv: bucket_no(kv[0]))}
     store = {
         "dataset": ds.name,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -649,7 +755,9 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
         "images_before": total_before,
         "images_after": total_kept,
         "base_repeats": base,
+        "base_repeats_note": base_note,
         "totals": {"families": len(orders), "duplicates": dups},
+        "repeats": bucket_repeats,
         "buckets": {name: {"families": len(items), "repeats": items[0]["repeats"]}
                     for name, items in sorted(by_bucket.items(),
                                                key=lambda kv: bucket_no(kv[0]))},
@@ -685,7 +793,8 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
 # --------------------------------------------------------------------------
 def cmd_families(ds, apply: bool = False, work_set=None, phash_distance: int = 6,
                  ssim: float = 0.995, corr: float = 0.85,
-                 rebuild: bool = False) -> dict:
+                 rebuild: bool = False, base_repeats: int = 0,
+                 split_corr: float = 0.0) -> dict:
     """把差分家族显式化，并按族的实际张数重分图桶（见模块 docstring 的四步）。
 
     返回 {"families", "images_before", "images_after", "duplicates",
@@ -706,10 +815,11 @@ def cmd_families(ds, apply: bool = False, work_set=None, phash_distance: int = 6
 
     print(f"[families] {len(files)} 张图  签名 {N}x{N}（去均值 + L2）  "
           f"跨源合并 corr>={corr}  同图 SSIM>={ssim} + pHash<={phash_distance} "
-          f"+ 块差<={DUP_BLOCK:g}")
+          f"+ 块差<={DUP_BLOCK:g}"
+          + (f"  族内子聚类 split_corr>={split_corr:g}" if split_corr > 0 else ""))
     params = {"corr": float(corr), "ssim": float(ssim),
               "phash_distance": int(phash_distance), "signature": N,
-              "work_set": _ws_label(work_set)}
+              "work_set": _ws_label(work_set), "split_corr": float(split_corr)}
     labels = _unique_labels(files)
 
     plans = None if rebuild else _from_store(ds, _load_store(ds) or {}, files, params)
@@ -719,5 +829,5 @@ def cmd_families(ds, apply: bool = False, work_set=None, phash_distance: int = 6
     else:
         if rebuild:
             print("[families] rebuild：忽略旧记录，重新算")
-        plans = _walk(ds, files, labels, phash_distance, ssim, corr)
-    return _finish(ds, files, labels, plans, params, apply)
+        plans = _walk(ds, files, labels, phash_distance, ssim, corr, split_corr=split_corr)
+    return _finish(ds, files, labels, plans, params, apply, base_repeats=base_repeats)
