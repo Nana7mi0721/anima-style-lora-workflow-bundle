@@ -138,9 +138,12 @@ def main() -> int:
                               "path": bucket_partial}],
                       kind="style", masked_loss=True)
     p5["masks_loss_dir"] = masks.as_posix()
+    stage1_partial = makecfg._toml_stage1(p5, paths, Path("cfg"), "demo")
     dataset_partial = makecfg._toml_dataset(p5, Path("E:/x"), "demo")
     check("conditioning_data_dir" not in dataset_partial,
           "部分图片缺 masks_loss 时不写 conditioning_data_dir")
+    check("masked_loss = true" not in stage1_partial,
+          "没有 subset 完整覆盖 masks_loss 时不写 masked_loss=true")
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
 

@@ -344,6 +344,32 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
     }
 
 
+def _subset_mask_status(p: dict, subset: dict) -> tuple[list[Path], list[Path]]:
+    """Return (images, images missing a masks_loss PNG) for one subset."""
+    masks_root = Path(p.get("masks_loss_dir") or "")
+    try:
+        images = [img for img in Path(subset["path"]).iterdir()
+                  if img.is_file() and img.suffix.lower() in curate.IMG_EXTS]
+    except OSError:
+        images = []
+    missing = [img for img in images
+               if not (masks_root / f"{img.stem}.png").is_file()]
+    return images, missing
+
+
+def _masked_loss_active(p: dict) -> bool:
+    """masked_loss is only effective when at least one subset has full mask coverage."""
+    if "masked_loss_active" in p:
+        return bool(p["masked_loss_active"])
+    active = False
+    if p.get("masked_loss"):
+        active = any(images and not missing
+                     for images, missing in
+                     (_subset_mask_status(p, s) for s in p.get("subsets", [])))
+    p["masked_loss_active"] = active
+    return active
+
+
 def _toml_stage1(p: dict, paths: dict, cfg_dir: Path, name: str) -> str:
     out_name = f"{name}_style_lora" if p["kind"] == "style" else f"{name}_lora"
     cache_te = "false" if (p.get("shuffle_tags") or p.get("nl_mode")) else "true"
@@ -390,7 +416,7 @@ flash_attn = true
 max_data_loader_n_workers = 0
 persistent_data_loader_workers = false
 seed = 42
-{f"masked_loss = true" if p.get('masked_loss') else ""}
+ {f"masked_loss = true" if _masked_loss_active(p) else ""}
 
 [anima_arguments]
 timestep_sample_method = "logit_normal"
@@ -442,15 +468,9 @@ def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
             f'num_repeats = {p["repeats"].get(s["name"], 1)}',
         ]
         if p.get("masked_loss"):
-            masks_root = Path(p.get("masks_loss_dir") or "")
-            try:
-                images = [img for img in Path(s["path"]).iterdir()
-                          if img.is_file() and img.suffix.lower() in curate.IMG_EXTS]
-            except OSError:
-                images = []
-            missing = [img for img in images
-                       if not (masks_root / f"{img.stem}.png").is_file()]
+            images, missing = _subset_mask_status(p, s)
             if images and not missing:
+                masks_root = Path(p.get("masks_loss_dir") or "")
                 lines.append(f'conditioning_data_dir = "{masks_root.as_posix()}"')
             elif missing:
                 print(f"[makecfg] ! masks_loss 缺少 {len(missing)}/{len(images)} 张"
@@ -519,7 +539,7 @@ def _rationale(p: dict, name: str, cfg_dir: Path) -> str:
 - 保存间隔：每 **{p['save_every_n_epochs']}** epoch（≈{p['save_every_n_epochs'] * p['steps_per_epoch']:.0f} steps）
 - 分辨率：{p['resolution']}（bucket {min_bres}~{max_bres}，step {step_bres}，不上采样），batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}
 - 文本编码：{('shuffle_caption=true / caption_tag_dropout_rate=0.1 / TE Cache=off' + ('（NL 模式，keep_tokens_separator=|||）' if p.get('nl_mode') else '')) if (p.get('shuffle_tags') or p.get('nl_mode')) else 'shuffle_caption=false / TE Cache=on'}
-- 损失遮罩：{'masked_loss=true（masks_loss/，255=正常 loss / 0=屏蔽文字）' if p.get('masked_loss') else '未启用（默认全图计算 loss）'}
+- 损失遮罩：{'masked_loss=true（masks_loss/，255=正常 loss / 0=屏蔽文字）' if _masked_loss_active(p) else '未启用（默认全图计算 loss）'}
 - 触发词：{p['trigger'] or '（未设置——记得在 caption 里置首）'}
 
 | subset | 图片数 | repeats | 有效样本 |
@@ -716,13 +736,16 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
         if token_stats["source"] != "tokenizer":
             lines.append("          -> 把 Qwen3 tokenizer 放到 <models_dir>/text_encoders/<模型>/ "
                          "可做精确校验（当前是保守估算）")
-        if p.get("masked_loss"):
+        if _masked_loss_active(p):
             lines.append(f"masked    true（masks_loss {p.get('masked_loss_count', 0)} 张；"
                          "255=正常 loss，0=屏蔽文字区域）")
             missing = p.get("count", 0) - int(p.get("masked_loss_count", 0))
             if missing > 0:
                 lines.append(f"          ⚠️ 仍有 {missing} 张图没有对应掩膜；"
                              "训练器可能因 conditioning 图缺失报错")
+        elif p.get("masked_loss"):
+            lines.append(f"masked    false（masks_loss {p.get('masked_loss_count', 0)} 张，"
+                         "但 subset 覆盖不完整，本次不写 masked_loss/conditioning）")
         elif p.get("masked_loss_count"):
             lines.append(f"masked    false（检测到 {p['masked_loss_count']} 张 masks_loss；"
                          "要启用请加 --masked-loss）")
