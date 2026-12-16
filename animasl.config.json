@@ -1,9 +1,9 @@
 {
   "home": "E:/LoRA_Train",
-  "anima_lora_dir": "E:/LoRA_Train/anima_lora",
+  "anima_lora_dir": "",
   "trainer_dir": "E:/LoRA_Train/Anima-Standalone-Trainer",
   "koharu_dir": "D:/Program/koharu",
-  "models_dir": "E:/LoRA_Train/anima_lora/models",
+  "models_dir": "E:/LoRA_Train/models",
   "python": "",
   "ml_python": "",
   "proxy_candidates": [

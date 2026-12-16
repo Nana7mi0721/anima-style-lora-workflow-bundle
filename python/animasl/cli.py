@@ -1095,8 +1095,8 @@ def _ml_hint(ml_py: str, stderr: str) -> None:
         print("                       <那个解释器的 Lib/site-packages 绝对路径>（这样 torch 复用现成的）")
         print(f"                       再 uv pip install --python {venv / 'Scripts' / 'python.exe'} rfdetr supervision")
     elif "No module named 'torch'" in last:
-        print("                    该解释器里没有 torch：先按 anima_lora 的说明装 torch(cu13x)，")
-        print("                    或把设置项 ml_python 指向训练用的 anima_lora venv。")
+        print("                    该解释器里没有 torch：把设置项 ml_python 指向带 torch 的")
+        print(f"                    `.animasl/venv`（推荐 {venv}），或任意已装 torch 的解释器。")
     else:
         print("                    把设置项 ml_python 指向带 torch+rfdetr 的解释器，见 README「ML 依赖」。")
 
@@ -1208,12 +1208,16 @@ def _doctor_home_check(cfg) -> list[str]:
 
 
 def _doctor_empty_venv_check(cfg) -> list[str]:
-    """Detect the empty `.venv` trap (`uv run --no-sync` under anima_lora/, kanzarin D1)."""
+    """Detect the empty `.venv` trap (`uv run --no-sync` creating a bare venv)."""
     lines: list[str] = []
-    for label, venv_py in (
-        ("anima_lora/.venv", Path(cfg.anima_lora_dir) / ".venv" / "Scripts" / "python.exe"),
+    checks: list[tuple[str, Path]] = [
         ("runtime venv", cfgmod.runtime_dir() / "venv" / "Scripts" / "python.exe"),
-    ):
+    ]
+    legacy_dir = str(cfg.get("anima_lora_dir") or "").strip()
+    if legacy_dir:
+        checks.insert(0, ("anima_lora/.venv（遗留）",
+                          Path(legacy_dir) / ".venv" / "Scripts" / "python.exe"))
+    for label, venv_py in checks:
         if venv_py.is_file() and not cfgmod.venv_has_package(str(venv_py), "torch") \
                 and not cfgmod.venv_has_package(str(venv_py), "requests"):
             lines.append(
@@ -1237,11 +1241,28 @@ def _doctor(home: str | None = None, proxies: bool = False) -> int:
     for line in _doctor_empty_venv_check(cfg):
         print(line)
     for key, path in (("trainer", Path(cfg.trainer_dir) / "anima_train_network.py"),
-                      ("anima_lora", Path(cfg.anima_lora_dir)),
                       ("koharu", Path(cfg.koharu_dir)),
                       ("tag dict", Path(cfg.tag_dict)),
                       ("danbooru general", Path(cfg.danbooru_general))):
         print(f"  {key:<15} {'OK ' if Path(path).exists() else '缺失'} {path}")
+    models = Path(cfg.models_dir)
+    print(f"  {'models':<15} {'OK ' if models.is_dir() else '缺失'} {models}")
+    for label, rel in (
+        ("DiT 底模", "diffusion_models/anima-base-v1.0.safetensors"),
+        ("Qwen3 编码器", "text_encoders/qwen_3_06b_base.safetensors"),
+        ("VAE", "vae/qwen_image_vae.safetensors"),
+    ):
+        p = models / rel
+        print(f"  {label:<15} {'OK ' if p.exists() else '缺失'} {p}")
+    tagger_dir = models / "taggers" / "pixai-tagger-v1.0"
+    print(f"  {'PixAI 打标器':<11} {'OK ' if tagger_dir.is_dir() else '缺失（autotag 需要；可手动下载）'} {tagger_dir}")
+    if not models.is_dir():
+        legacy_dir = str(cfg.get("anima_lora_dir") or "").strip()
+        if legacy_dir:
+            legacy_models = Path(legacy_dir) / "models"
+            if legacy_models.is_dir():
+                print(f"                  ⚠️ 检测到旧目录 {legacy_models}；运行 scripts/migrate-models.ps1 迁移，"
+                      f"或把设置项 models_dir 指过去。")
     for which, label in (("layout", "rfdetr 文字检测"), ("inpaint", "lama 修补")):
         model = cfgmod.find_model(cfg, which)
         print(f"  {label:<13} {'OK ' if model else '缺失'} {model or ''}")

@@ -17,8 +17,8 @@
     - id: dsh-anima-style-lora
       name: dsh-anima-style-lora
       config:
-        # ANIMASL_HOME 显式覆盖；默认 ~/LoRA_Train。animaLoraDir 由 lib/index.js
-        # 按 home/anima_lora 推导，不再重复硬编码。
+        # ANIMASL_HOME 显式覆盖；默认 ~/LoRA_Train。anima_lora 已退役，
+        # animaLoraDir 默认留空（仅复用旧 .venv 时才需要在运行时配置里填）。
         home: !!js process.env.ANIMASL_HOME || (process.env.USERPROFILE || process.env.HOME) + '/LoRA_Train'
 
     - id: preset-anima-style-lora

@@ -97,14 +97,14 @@ DEFAULTS: dict[str, Any] = {
     # python / tool paths
     "python": "",                # interpreter used for GPU stages
     "ml_python": "",             # empty -> <runtime>/venv, then <bundle>/python/.venv
-    "models_dir": "E:/LoRA_Train/anima_lora/models",
-    "anima_lora_dir": "E:/LoRA_Train/anima_lora",
+    "models_dir": "E:/LoRA_Train/models",
+    "anima_lora_dir": "",        # 已退役；仅作为可选遗留项（复用旧 .venv 时再填）
     "trainer_dir": "E:/LoRA_Train/Anima-Standalone-Trainer",
     "koharu_dir": "D:/Program/koharu",
     # tag dictionaries (offline)
     "tag_dict": "E:/LoRA_Train/tags.json",
     "danbooru_general": "E:/LoRA_Train/BooruDatasetTagManagerPlus/Data/danbooru_dataset_general.csv",
-    "danbooru_classified": "E:/LoRA_Train/anima_lora/models/danbooru_tags_classified.csv",
+    "danbooru_classified": "E:/LoRA_Train/models/danbooru_tags_classified.csv",
     "character_dict": "E:/LoRA_Train/BooruDatasetTagManagerPlus/Data/danbooru_character_tags.csv",
     # 在线拉下来的 danbooru 活跃别名表（`animasl synonyms --apply` 写这里）。
     # 本地 tags.json / general.csv 的 other_names 是日文中文同义写法，**不含英文别名**，
@@ -506,9 +506,15 @@ def find_python(cfg: Config) -> str:
         str(runtime_dir() / "venv" / "bin" / "python"),
         str(BUNDLE_ROOT / "python" / ".venv" / "Scripts" / "python.exe"),
         str(BUNDLE_ROOT / "python" / ".venv" / "bin" / "python"),
-        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "Scripts" / "python.exe"),
-        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "bin" / "python"),
     ]
+    # anima_lora 已退役：只有显式配置了遗留目录才参与探测，空值绝不能拼成
+    # 当前工作目录下的 `.venv`（否则会误中无关的工程 venv）。
+    legacy_dir = str(cfg.get("anima_lora_dir") or "").strip()
+    if legacy_dir:
+        auto_venvs += [
+            str(Path(legacy_dir) / ".venv" / "Scripts" / "python.exe"),
+            str(Path(legacy_dir) / ".venv" / "bin" / "python"),
+        ]
     existing_venvs = [c for c in auto_venvs if c and Path(c).exists()]
     for cand in existing_venvs:
         if venv_has_package(cand, "requests"):
@@ -529,9 +535,13 @@ def find_ml_python(cfg: Config) -> str:
         str(runtime_dir() / "venv" / "bin" / "python"),
         str(BUNDLE_ROOT / "python" / ".venv" / "Scripts" / "python.exe"),
         str(BUNDLE_ROOT / "python" / ".venv" / "bin" / "python"),
-        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "Scripts" / "python.exe"),
-        str(Path(cfg.get("anima_lora_dir", "")) / ".venv" / "bin" / "python"),
     ]
+    legacy_dir = str(cfg.get("anima_lora_dir") or "").strip()
+    if legacy_dir:
+        auto_venvs += [
+            str(Path(legacy_dir) / ".venv" / "Scripts" / "python.exe"),
+            str(Path(legacy_dir) / ".venv" / "bin" / "python"),
+        ]
     existing_venvs = [c for c in auto_venvs if c and Path(c).exists()]
     for cand in existing_venvs:
         if venv_has_package(cand, "torch"):

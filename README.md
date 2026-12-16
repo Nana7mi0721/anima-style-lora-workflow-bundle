@@ -416,14 +416,17 @@ train_configs/<name>/  <name>_lora_stage1.toml + dataset_<name>.toml + train_<na
 ## 环境要求
 
 - DSH ≥ 0.2.3-alpha.2（`@deepseek-ai/dsh-tools` peer；Node.js ≥ 24.22.3）
-- **ML venv（torch + rfdetr）**：只有「文字检测与修补」阶段用得到，**bundle 里不自带**。
+- **模型资产**：默认放在 `<home>/models`（即 `E:/LoRA_Train/models`），其下按
+  `diffusion_models/`、`text_encoders/`、`vae/`、`taggers/` 分层。旧 `anima_lora/models`
+  可用 `scripts/migrate-models.ps1` 迁移；插件不再依赖 `anima_lora` 目录本身。
+- **ML venv（torch + rfdetr）**：只有「文字检测与修补」/「原生打标」阶段用得到，**bundle 里不自带**。
   解释器按 `ml_python` 设置项 → `<home>/.animasl/venv` → `<bundle>/python/.venv` → 数据集解释器
   的顺序找，第一个存在的即中选。推荐放 `<home>/.animasl/venv`（放 bundle 里重装会被覆盖）：
 
   ```bat
-  uv venv --python E:/LoRA_Train/anima_lora/.venv/Scripts/python.exe E:/LoRA_Train/.animasl/venv
-  :: 复用现成的 torch：写一行 .pth 指向那个解释器的 site-packages
-  echo E:\LoRA_Train\anima_lora\.venv\Lib\site-packages > E:\LoRA_Train\.animasl\venv\Lib\site-packages\_ref.pth
+  :: 用任意带 torch 的解释器建 venv（本机是 ComfyUI 的 Python），再用 .pth 复用它的 site-packages
+  uv venv --python E:/ComfyUI/python/python.exe E:/LoRA_Train/.animasl/venv
+  echo E:\ComfyUI\python\Lib\site-packages > E:\LoRA_Train\.animasl\venv\Lib\site-packages\_ref_torch.pth
   uv pip install --python E:/LoRA_Train/.animasl/venv/Scripts/python.exe rfdetr==1.7.0 supervision
   ```
 
