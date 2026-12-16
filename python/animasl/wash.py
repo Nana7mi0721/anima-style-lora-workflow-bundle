@@ -2,8 +2,8 @@
 
 Implements the rules of `Anima_style_LoRA_打标指南.md`:
 
-  §3   hard constraints   single line, lowercase, spaces (no underscores except
-                          score_*), ", " separator, no leading comma, 20-45 tags,
+  §3   hard constraints   single line, lowercase, spaces (no underscores;
+                          score_* dropped), ", " separator, no leading comma, 20-45 tags,
                           trigger word first and unique
   §7.2 alias / deprecated table
   §7.3 colour downgrade + multicolored hair
