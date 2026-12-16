@@ -143,6 +143,21 @@ def main() -> int:
               f"apply 前生成 caption 快照（{snaps[-1].name if snaps else '无'}）")
         check(res2.get("written", 0) >= 1, "overwrite 模式会重写已有 caption")
 
+        # 大数据集回归：stdout 的 JSONL 结果不能被日志限长逻辑裁掉
+        big = home / "big_tagger.py"
+        big.write_text(
+            "import argparse, json\n"
+            "p = argparse.ArgumentParser(); p.add_argument('--batch-manifest'); p.parse_known_args()\n"
+            "for i in range(1, 501): print(json.dumps({'id': str(i), 'status': 'ok'}), flush=True)\n",
+            encoding="utf-8",
+        )
+        big_manifest = home / "big_batch.json"
+        big_manifest.write_text("[]", encoding="utf-8")
+        big_results, big_error = autotag._run_batch(
+            sys.executable, big, big_manifest, [])
+        check(len(big_results) == 500 and not big_error,
+              f"500 张的 JSONL 结果全部保留（实际 {len(big_results)} 条，error={big_error!r}）")
+
         print(f"\n[autotag-offline] {passed} 项通过"
               + (f"，{len(errors)} 项失败:\n- " + "\n- ".join(errors) if errors else "，ALL OK"))
         return 1 if errors else 0

@@ -115,7 +115,7 @@ def _run_batch(py: str, script: Path, manifest: Path, extra: list[str] | None = 
     out_lines: list[str] = []
     err_lines: list[str] = []
 
-    def _drain(stream, sink):
+    def _drain(stream, sink, cap=False):
         try:
             for line in stream:
                 stripped = line.rstrip()
@@ -132,14 +132,16 @@ def _run_batch(py: str, script: Path, manifest: Path, extra: list[str] | None = 
                                 pass
                     continue
                 sink.append(stripped)
-                if len(sink) > 400:
+                # stdout 是每图一条 JSONL 的结果通道，绝不能裁剪；只有 stderr
+                # 的日志尾巴可以限长（>400 张的数据集曾因此丢前面所有结果）。
+                if cap and len(sink) > 400:
                     del sink[:200]
         except Exception:
             pass
 
     threads = [
         threading.Thread(target=_drain, args=(proc.stdout, out_lines), daemon=True),
-        threading.Thread(target=_drain, args=(proc.stderr, err_lines), daemon=True),
+        threading.Thread(target=_drain, args=(proc.stderr, err_lines, True), daemon=True),
     ]
     for thread in threads:
         thread.start()

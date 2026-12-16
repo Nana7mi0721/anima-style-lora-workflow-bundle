@@ -192,6 +192,20 @@ check(keep_loss.getpixel((0, 0)) == 255,
 check(patch_loss.getpixel((0, 0)) == 0,
       "文字掩膜导出为 0（屏蔽文字区域 loss）")
 
+# 大数据集回归：stdout 的 JSONL 结果不能被日志限长逻辑裁掉
+big = home / "big_ml.py"
+big.write_text(
+    "import argparse, json\n"
+    "p = argparse.ArgumentParser(); p.add_argument('--batch-manifest'); p.parse_known_args()\n"
+    "for i in range(1, 501): print(json.dumps({'id': str(i), 'status': 'ok'}), flush=True)\n",
+    encoding="utf-8",
+)
+big_manifest = home / "big_batch.json"
+big_manifest.write_text("[]", encoding="utf-8")
+big_results, big_error = textmod._run_batch(sys.executable, big, big_manifest, [])
+check(len(big_results) == 500 and not big_error,
+      f"500 张的 JSONL 结果全部保留（实际 {len(big_results)} 条，error={big_error!r}）")
+
 if KEEP:
     print(f"  现场保留在 {home}")
 else:
