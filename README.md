@@ -17,7 +17,7 @@ DSH 插件 + skill + agent 预设：**Anima 风格 LoRA 全流程**（下载 →
 
 ### 长任务进度与取消
 
-- `fetch` / `enrich` / `dedup` / `families` / `thumbs` / `text` 把结构化进度写到 **stderr**
+- `fetch` / `enrich` / `dedup` / `families` / `thumbs` / `text` / `autotag` 把结构化进度写到 **stderr**
   （`@@PROGRESS {"done":42,"total":200,"msg":"detect"}`），stdout 仍只留机器可读结果。
   `anima_stage` / `anima_job` 的返回值带 `progress: {done,total,percent,etaSeconds,phase}`，
   `anima_status` 的运行列表也会显示当前百分比。
@@ -180,7 +180,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 
 插件的 `config`（在 profile 的 `cordis.patch.yml` 里改）：`home` / `pythonDir` / `python` / `mlPython` / `runtimeDir` / `animaLoraDir` / `timeoutMs` / `longTimeoutMs`。
 
-## 二十个阶段
+## 二十一个阶段
 
 ### 图桶：根下任何含图的子目录都是数据
 
@@ -205,6 +205,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 | `text` | `warnRatio`(0.08)、`dropRatio`(0.30)、`patchSmall`、`thresholds`、`dilate`(6)、`keepMasks` | `masks/`（修补成功后清掉本次用过的）、`text_report.csv`；修补后自动把 `wash` 标 stale |
 | `text-rollback` | `names`（只恢复这几张，省略则全部） | 从 `_pipeline/orig_text/` 把修补前的原图搬回去。**`text --apply` 是不可逆的**——RF-DETR 会把纯白 censor bar（平坦色块）与裸露皮肤/肢体（抬起的小腿＋黑高跟鞋）误当文字，LaMa 一补就回不去；这是唯一的后路，恢复后自动把 `wash` 标 stale |
 | `rename` | `start`(1)、`digits`(4)、`move`、`workSet` | 桶内就地重排、跨桶编号连续；`<桶>/0001.ext` + `rename_map.csv`（只追加，带 `bucket` 列）+ `per_image.json` |
+| `autotag` | `backend`（`pixai-v1` 默认 / `camie-v2` / `pixai-onnx`）、`generalThr`(0.35)、`characterThr`(0.50)、`ratingThr`(0.41)、`dropCategories`、`onlyMissing`(默认 true)、`overwrite`、`limit`、`workSet`；`apply` 才写盘 | 默认 dry-run 只出 `_pipeline/autotag_report.csv`；apply 后写 `<桶>/<stem>.txt` 并记 `per_image.json`（`caption_source="autotag"`），写前自动快照。style 默认丢 `style,copyright,meta`，character 默认丢 `character,copyright,meta`；评级不进 caption |
 | `wash` | `trigger`、`rules`、`minTags`/`maxTags`、`prefer`(A\|C)、`dropMarks`、`refreshBooru`(只忽略手删名单)、`refreshSource`(最狠：连手删名单都不看)、`nlMode`、`keepSnapshots`、`noImages`、`workSet` | 每个图桶里的 `NNNN.txt` + `wash_report.csv` + `review_todo.csv` + `wash_diff.csv`（本次 vs 上次改了哪些）+ `captions_prev/` 快照（留 1 代）；形态闸门含 `, ` 空格 / non-ascii / weight-syntax / escaped-parenthesis / 512 token 预算 |
 | `review-list` / `apply-review` | `payload` | 看图必答字段的往返 |
 | `fix-caption` | `name`(必填)、`add`/`remove`/`set` 三选一 | 只改点名的那一张 caption（写盘前留快照，写盘后出 `wash_diff.csv`） |
@@ -220,7 +221,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 |---|---|---|
 | 写盘是默认行为 | `init`、`thumbs` | **不吃 `apply`**；`init` 靠 `force`/`reset` 控制 |
 | 默认写盘、`dryRun` 反转 | `fetch`、`import` | 预演用 `dryRun:true` |
-| 默认 dry-run、要 `apply:true` | `enrich`、`families`、`dedup`、`screen`、`text`、`rename`、`wash`、`apply-review`、`fix-caption`、`exclude`、`makecfg` | 不带就只出报告（`enrich` 的 dry-run **仍会发请求**——它就是给你看命中率的） |
+| 默认 dry-run、要 `apply:true` | `enrich`、`families`、`dedup`、`screen`、`text`、`rename`、`autotag`、`wash`、`apply-review`、`fix-caption`、`exclude`、`makecfg` | 不带就只出报告（`enrich` 的 dry-run **仍会发请求**；`autotag` 的 dry-run 只出 `_pipeline/autotag_report.csv`） |
 | 只读 | `status`、`review-list`、`verify`、`dict-check` | 没有 `apply`（`synonyms` 的 `apply` 是另一个意思：把拉到的别名表落盘） |
 
 **dry-run 不会把阶段标成 done**：没写盘的那一跑在 `manifest.json` 里记成 `preview`，`anima_status` 显示 `▷`，`done=[…]` 里也不会出现它——所以「报告看过了但还没落地」和「已经做完了」不会被混为一谈。`anima_status` 的状态行图例：`✔` 已完成、`▷` 只跑过 dry-run、`↻` 上游改过需重跑、`✘` 失败、`·` 未跑。它现在还会多打一行 **caption 健康度**（标签数 min/avg/max、缺 txt、孤立 txt、空 caption、低于 20 / 高于 45 的计数、触发词缺失或不在首位 + 最多 5 个例子），数据集用了 `images/` 以外的桶时再多打一行 **图桶**（`图桶: clean 109图/109caption、watermark 33图/33caption`），以及 **冲突族**（族→有该族冲突的图片数，只作 warn 提示，不再把双色发/内着并列当硬约束），最后一行是 **占用体检**（见下）。
@@ -419,6 +420,11 @@ train_configs/<name>/  <name>_lora_stage1.toml + dataset_<name>.toml + train_<na
 - **模型资产**：默认放在 `<home>/models`（即 `E:/LoRA_Train/models`），其下按
   `diffusion_models/`、`text_encoders/`、`vae/`、`taggers/` 分层。旧 `anima_lora/models`
   可用 `scripts/migrate-models.ps1` 迁移；插件不再依赖 `anima_lora` 目录本身。
+- **原生打标模型（手动下载）**：`pixai-labs/pixai-tagger-v1.0` →
+  `<home>/models/taggers/pixai-tagger-v1.0`（主后端，1008px）；备选
+  `Camais03/camie-tagger-v2` → `<home>/models/taggers/camie-tagger-v2`。也可在 `.animasl\venv`
+  里手动跑 `python python/animasl/ml/tagger.py --backend pixai-v1 --download` 触发下载
+  （不会自动拉取大模型）。
 - **ML venv（torch + rfdetr）**：只有「文字检测与修补」/「原生打标」阶段用得到，**bundle 里不自带**。
   解释器按 `ml_python` 设置项 → `<home>/.animasl/venv` → `<bundle>/python/.venv` → 数据集解释器
   的顺序找，第一个存在的即中选。推荐放 `<home>/.animasl/venv`（放 bundle 里重装会被覆盖）：
