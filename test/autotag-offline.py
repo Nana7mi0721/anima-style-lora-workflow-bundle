@@ -1,0 +1,159 @@
+"""Offline regression for the native autotag stage (no model, no network).
+
+The real ML script is replaced with a tiny JSONL mock so these assertions stay
+millisecond-fast while still exercising the dataset semantics:
+
+  * style category/copyright/meta tags never reach the caption;
+  * ``--only-missing`` skips images with a caption or authoritative booru tags;
+  * a single-image OOM is recorded and does not abort the batch;
+  * ``--apply`` snapshots existing captions and writes ``per_image.json`` facts.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import contextlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+KEEP = "--keep" in sys.argv
+BUNDLE = Path(__file__).resolve().parents[1]
+HOME_ROOT = Path(os.environ.get("ANIMASL_TEST_HOME", "E:/LoRA_Train"))
+sys.path.insert(0, str(BUNDLE / "python"))
+
+from animasl import autotag  # noqa: E402
+from animasl import config as cfgmod  # noqa: E402
+from animasl import manifest  # noqa: E402
+from animasl import state as pstate  # noqa: E402
+
+errors: list[str] = []
+passed = 0
+
+
+def check(ok: bool, message: str) -> None:
+    global passed
+    if ok:
+        passed += 1
+        print(f"  ok    {message}")
+    else:
+        errors.append(message)
+        print(f"  FAIL  {message}")
+
+
+def run_quiet(fn, *args, **kwargs):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        result = fn(*args, **kwargs)
+    return result, buf.getvalue()
+
+
+def main() -> int:
+    home = Path(tempfile.mkdtemp(prefix="_autotag_", dir=str(HOME_ROOT / "datasets")))
+    try:
+        cfg = cfgmod.Config.load(home=str(home))
+        ds = cfg.dataset("demo")
+        for sub in ("images", "00_raw", "_pipeline"):
+            (ds.root / sub).mkdir(parents=True, exist_ok=True)
+
+        mf = manifest.Manifest(ds.manifest_file).create("demo", trigger="@test", source="manual")
+        mf.set_cfg("kind", "style")
+        mf.set_stage("init", "done")
+        mf.save()
+
+        for name in ("0001.png", "0002.png", "0003.png", "0004.png"):
+            (ds.images_dir / name).write_bytes(b"png")
+        (ds.images_dir / "0002.txt").write_text("existing caption", encoding="utf-8")
+        (ds.pipe_dir / "raw_posts.jsonl").write_text(
+            json.dumps({"filename": "0003.png", "tags": ["1girl", "solo"]}) + "\n",
+            encoding="utf-8",
+        )
+
+        mock = home / "mock_tagger.py"
+        mock.write_text(
+            "import argparse, json, sys\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--batch-manifest')\n"
+            "p.add_argument('--backend'); p.add_argument('--model-dir')\n"
+            "p.add_argument('--device'); p.add_argument('--general-thr')\n"
+            "p.add_argument('--character-thr'); p.add_argument('--rating-thr')\n"
+            "a = p.parse_args()\n"
+            "items = json.load(open(a.batch_manifest, encoding='utf-8'))\n"
+            "for i, item in enumerate(items, 1):\n"
+            "    name = str(item['image'])\n"
+            "    if name.endswith('0004.png'):\n"
+            "        rec = {'id': str(item['id']), 'status': 'oom', 'error': 'CUDA out of memory'}\n"
+            "    else:\n"
+            "        rec = {'id': str(item['id']), 'status': 'ok', 'seconds': 0.01, 'categories': {\n"
+            "            'general': {'1girl': 0.95, 'long_hair': 0.80},\n"
+            "            'character': {'some_character': 0.70},\n"
+            "            'style': {'anime_coloring': 0.91},\n"
+            "            'copyright': {'some_series': 0.60},\n"
+            "            'meta': {'highres': 0.55},\n"
+            "            'rating': {'rating:e': 0.93},\n"
+            "        }}\n"
+            "    print(json.dumps(rec, ensure_ascii=False), flush=True)\n"
+            "    print('@@PROGRESS ' + json.dumps({'done': i, 'total': len(items), 'msg': 'tag'}), file=sys.stderr, flush=True)\n",
+            encoding="utf-8",
+        )
+        autotag.TAGGER = mock
+        autotag.cfgmod.find_ml_python = lambda cfg: sys.executable  # type: ignore[assignment]
+
+        res, out = run_quiet(autotag.cmd_autotag, ds, apply=True)
+        check(res.get("ok") == 1 and res.get("skipped") == 2 and res.get("oom") == 1,
+              f"批次统计：ok=1 skipped=2 oom=1（实际 {res}）")
+
+        caption = (ds.images_dir / "0001.txt").read_text(encoding="utf-8")
+        check("1girl" in caption and "long hair" in caption and "some character" in caption,
+              f"保留 general/character 标签（实际 {caption!r}）")
+        check("anime coloring" not in caption and "some series" not in caption
+              and "highres" not in caption,
+              f"style 数据集不泄漏 style/copyright/meta 标签（实际 {caption!r}）")
+        check("rating" not in caption, "rating 不进 caption")
+
+        with open(ds.pipe_dir / "autotag_report.csv", encoding="utf-8", newline="") as fh:
+            report = {row["file"]: row for row in csv.DictReader(fh)}
+        check(report["0002.png"]["status"] == "skipped-txt", "已有非空 caption 的图被跳过")
+        check(report["0003.png"]["status"] == "skipped-booru", "已有 booru 权威标签的图被跳过")
+        check(report["0001.png"]["rating"] == "explicit", "rating:e -> explicit")
+        check(report["0001.png"]["dropped_cats"].startswith("style:1"),
+              f"报告记录被丢弃类别（{report['0001.png']['dropped_cats']}）")
+        check(report["0004.png"]["status"] == "oom", "单图 OOM 被记录且不中断批次")
+
+        st = pstate.State.load(ds)
+        check(st.get("0001.png").get("caption_source") == "autotag",
+              "per_image.json 记 caption_source=autotag")
+        check("oom" in out or "完成" in out, "完成日志可见")
+
+        # Second pass with overwrite: now 0001/0002 have captions, so the
+        # pre-write snapshot must contain them.
+        res2, _ = run_quiet(autotag.cmd_autotag, ds, overwrite=True, apply=True)
+        snap_root = ds.pipe_dir / "captions_prev"
+        snaps = sorted(p for p in snap_root.iterdir() if p.is_dir()) if snap_root.exists() else []
+        check(bool(snaps) and (snaps[-1] / "0001.txt").exists(),
+              f"apply 前生成 caption 快照（{snaps[-1].name if snaps else '无'}）")
+        check(res2.get("written", 0) >= 1, "overwrite 模式会重写已有 caption")
+
+        print(f"\n[autotag-offline] {passed} 项通过"
+              + (f"，{len(errors)} 项失败:\n- " + "\n- ".join(errors) if errors else "，ALL OK"))
+        return 1 if errors else 0
+    finally:
+        if KEEP:
+            print(f"[autotag-offline] --keep：现场留在 {home}")
+        else:
+            resolved = home.resolve()
+            if resolved.is_dir() and resolved.name.startswith("_autotag_"):
+                shutil.rmtree(resolved, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

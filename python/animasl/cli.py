@@ -21,6 +21,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import autotag
 from . import config as cfgmod
 from . import curate, dicts, enrich, fetch, makecfg, manifest, net, wash
 
@@ -151,6 +152,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("rename", "重排编号为 0001…（下载后、洗标前；认图桶，桶内就地重排）")
     sp.add_argument("--start", type=int, default=1)
     sp.add_argument("--digits", type=int, default=4)
+    sp.add_argument("--work-set", default="", help="只处理这些图桶（逗号分隔）；默认自动发现")
+    _apply(sp)
+
+    sp = add("autotag", "原生自动打标（PixAI Tagger v1.0 / Camie v2；默认 dry-run）")
+    sp.add_argument("--backend", default="pixai-v1",
+                    choices=["pixai-v1", "camie-v2", "pixai-onnx"])
+    sp.add_argument("--general-thr", type=float, default=0.35)
+    sp.add_argument("--character-thr", type=float, default=0.50)
+    sp.add_argument("--rating-thr", type=float, default=0.41)
+    sp.add_argument("--drop-categories", default="",
+                    help="整类丢弃，逗号分隔；省略按数据集 kind 自动"
+                         "（style=style,copyright,meta；character=character,copyright,meta）")
+    sp.add_argument("--only-missing", action=argparse.BooleanOptionalAction, default=True,
+                    help="跳过已有非空 caption 或已有 booru 权威标签的图（默认开）")
+    sp.add_argument("--overwrite", action="store_true",
+                    help="忽略已有 caption / booru 标签，全部重新打标")
+    sp.add_argument("--limit", type=int, default=0)
     sp.add_argument("--work-set", default="", help="只处理这些图桶（逗号分隔）；默认自动发现")
     _apply(sp)
 
@@ -903,6 +921,17 @@ def main(argv: list[str] | None = None) -> int:
         curate.cmd_rename(ds, start=args.start, digits=args.digits, apply=args.apply,
                           work_set=_work_set(args))
         _mark(ds, "rename", _applied(args))
+        return 0
+
+    if cmd == "autotag":
+        autotag.cmd_autotag(
+            ds, backend=args.backend, general_thr=args.general_thr,
+            character_thr=args.character_thr, rating_thr=args.rating_thr,
+            drop_categories=args.drop_categories, only_missing=args.only_missing,
+            overwrite=args.overwrite, limit=args.limit, apply=args.apply,
+            work_set=_work_set(args),
+        )
+        _mark(ds, "autotag", _applied(args))
         return 0
 
     if cmd == "families":
