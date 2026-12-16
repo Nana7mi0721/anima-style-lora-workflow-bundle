@@ -174,6 +174,24 @@ check(md5(again) == before2, "detectOnly 不改图片像素")
 check(any((ds.pipe_dir / "masks").glob("contact_sheet_*.jpg")),
       "detectOnly 产出 contact_sheet_*.jpg 拼图预览")
 
+# export-loss-masks：不改原图，只把 255=patch 反转为 255=正常 loss
+calls.write_text("", encoding="utf-8")
+before_export = md5(ds.images_dir / "small.png")
+ret3, _out3 = run(textmod.cmd_text, ds, apply=True, export_loss_masks=True)
+check(ret3.get("loss_masks", 0) >= 3,
+      f"export-loss-masks 导出掩膜（实际 {ret3.get('loss_masks')} 张）")
+check(md5(ds.images_dir / "small.png") == before_export,
+      "export-loss-masks 不改原图像素")
+check(calls.read_text(encoding="utf-8").split().count("inpaint") == 0,
+      "export-loss-masks 不启动修补")
+from PIL import Image as _Image  # noqa: E402
+keep_loss = _Image.open(ds.root / "masks_loss" / "keep.png").convert("L")
+patch_loss = _Image.open(ds.root / "masks_loss" / "patch.png").convert("L")
+check(keep_loss.getpixel((0, 0)) == 255,
+      "无文字图导出为全 255（正常 loss）")
+check(patch_loss.getpixel((0, 0)) == 0,
+      "文字掩膜导出为 0（屏蔽文字区域 loss）")
+
 if KEEP:
     print(f"  现场保留在 {home}")
 else:

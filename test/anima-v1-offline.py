@@ -113,6 +113,25 @@ def main() -> int:
     check(wash.is_protect_bucket("protect", style_rules)
           and not wash.is_protect_bucket("images", style_rules),
           "保护桶识别正确")
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="anima-v1-mask-"))
+    bucket = tmp / "images"
+    bucket.mkdir()
+    (bucket / "0001.png").write_bytes(b"png")
+    masks = tmp / "masks_loss"
+    masks.mkdir()
+    (masks / "0001.png").write_bytes(b"png")
+    p4 = makecfg.plan(None, [{"name": "images", "count": 1, "path": bucket}],
+                      kind="style", masked_loss=True)
+    p4["masks_loss_dir"] = masks.as_posix()
+    stage1_mask = makecfg._toml_stage1(p4, paths, Path("cfg"), "demo")
+    dataset_mask = makecfg._toml_dataset(p4, Path("E:/x"), "demo")
+    check("masked_loss = true" in stage1_mask, "masked_loss 写入 stage1.toml")
+    check("conditioning_data_dir" in dataset_mask
+          and masks.as_posix() in dataset_mask,
+          "masked_loss 在对应 subset 写 conditioning_data_dir")
+    import shutil
+    shutil.rmtree(tmp, ignore_errors=True)
 
     print("\n[4] CLI 参数")
     parser = cli.build_parser()
@@ -120,6 +139,8 @@ def main() -> int:
     check(a.shuffle_tags is True and a.nl_mode is True, "makecfg --shuffle-tags/--nl-mode")
     b = parser.parse_args(["wash", "--dataset", "d", "--nl-mode"])
     check(b.nl_mode is True, "wash --nl-mode")
+    c = parser.parse_args(["makecfg", "--dataset", "d", "--masked-loss"])
+    check(c.masked_loss is True, "makecfg --masked-loss")
 
     print(f"\n[anima-v1-offline] {ok} 项通过，{fail} 项失败")
     return 0 if fail == 0 else 1

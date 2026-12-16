@@ -274,7 +274,7 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
              device: str = "", classes: str = "text,onomatopoeia", limit: int = 0,
              detect_only: bool = False, inpaint_only: bool = False,
              keep_masks: bool | None = None, work_set=None,
-             masks_tag: str = "") -> dict:
+             masks_tag: str = "", export_loss_masks: bool = False) -> dict:
     ds.ensure_dirs()
     cfg = ds.cfg
     rules = dict(rules_over or {})
@@ -298,6 +298,7 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
     clean_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(masks_tag or "").strip()).strip("._-")
     masks_dir = (ds.pipe_dir / "masks" / clean_tag) if clean_tag else (ds.pipe_dir / "masks")
     backup_dir = ds.pipe_dir / "orig_text"
+    loss_masks_dir = ds.root / "masks_loss"
     masks_dir.mkdir(parents=True, exist_ok=True)
     meta_file = masks_dir / "_run_meta.json"
     if meta_file.is_file() and not inpaint_only:
@@ -313,7 +314,10 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
         except Exception:
             pass
     detect_args = ["--thresholds", thresholds, "--classes", classes, "--dilate", str(dilate)]
-    if detect_only:
+    # export_loss_masks 是检测的另一种消费方式：不改原图，只把掩膜反转为
+    # sd-scripts 的 loss 权重图（255=正常 loss，0=屏蔽文字区域）。
+    preview_only = detect_only or export_loss_masks
+    if preview_only:
         detect_args.append("--save-overlay")
     if rules.get("fp_filter", cfg.get("text_fp_filter", True)) is False:
         detect_args.append("--no-fp-filter")
@@ -338,7 +342,9 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
         return {"count": 0}
 
     print(f"[text] {len(files)} 张图  占比 >{drop:.0%} 剔除 / >{patch_min:.2%} 修补 / "
-          f"classes={classes} dilate={dilate} {'（仅检测）' if detect_only else ''}")
+          f"classes={classes} dilate={dilate}"
+          f"{'（仅检测）' if detect_only else ''}"
+          f"{'（导出 masks_loss）' if export_loss_masks else ''}")
     if not TEXTDET.exists() or not INPAINT.exists():
         print(f"[text] ! 缺少 ML 脚本：{TEXTDET} / {INPAINT}")
         return {"count": 0, "failed": len(files)}
@@ -436,8 +442,32 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
             if sheets:
                 print(f"[text] detectOnly 拼图预览 {len(sheets)} 张 -> {masks_dir}/contact_sheet_*.jpg")
 
+    # ---- Export loss masks: invert 255=patch -> 255=normal loss -------------- 
+    exported = 0
+    if export_loss_masks:
+        try:
+            import numpy as np
+            from PIL import Image
+
+            loss_masks_dir.mkdir(parents=True, exist_ok=True)
+            for _rid, (f, _info, _m) in files_by_id.items():
+                mask_path = masks_dir / f"{f.stem}.mask.png"
+                if not mask_path.exists():
+                    continue
+                with Image.open(mask_path) as mask:
+                    arr = 255 - np.asarray(mask.convert("L"), dtype=np.uint8)
+                dest = loss_masks_dir / f"{f.stem}.png"
+                tmp = dest.with_name(f".{dest.stem}.tmp.png")
+                Image.fromarray(arr, mode="L").save(tmp, format="PNG", optimize=True)
+                tmp.replace(dest)
+                exported += 1
+            print(f"[text] masks_loss 导出 {exported} 张 -> {loss_masks_dir}"
+                  "（255=正常 loss，0=屏蔽文字区域）")
+        except Exception as exc:
+            print(f"[text] ! masks_loss 导出失败：{type(exc).__name__}: {exc}")
+
     # ---- Stage B: inpaint every patch candidate in ONE process -------------
-    if apply and not detect_only:
+    if apply and not detect_only and not export_loss_masks:
         patch_ids = [rid for rid, row in row_by_id.items()
                      if row["decision"] == "patch" and not row["patched"]]
         patch_items: list[dict] = []
@@ -522,7 +552,7 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
                 row["notes"] = (row["notes"] + "|residual-text").strip("|")
 
     drops: list[tuple[Path, str, dict]] = []
-    if apply:
+    if apply and not export_loss_masks:
         for rid, row in row_by_id.items():
             if row["decision"] != "drop":
                 continue
@@ -542,6 +572,7 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
         "drop_ratio": drop,
         "patch_min_ratio": patch_min,
         "detect_only": bool(detect_only),
+        "export_loss_masks": bool(export_loss_masks),
         "inpaint_only": bool(inpaint_only),
         "masks_tag": clean_tag,
         "count": len(rows),
@@ -603,4 +634,5 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
         print(f"         masks/ 现在 {cfgmod.human_bytes(masks_used)}"
               "（含失败图与未修补图的掩膜，重试要用；要全清就手动删 masks/）")
     return {"count": len(rows), "patched": patched, "dropped": len(drops), "failed": failed,
-            "small": small, "kept": kept, "masks_removed": removed, "masks_freed": freed}
+            "small": small, "kept": kept, "masks_removed": removed, "masks_freed": freed,
+            "loss_masks": exported}

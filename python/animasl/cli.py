@@ -142,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="修补后保留掩膜（默认清掉本次用过的；失败的掩膜始终保留）")
     sp.add_argument("--masks-tag", default="",
                     help="可选的掩膜轮次子目录名（如 t015），隔离不同阈值轮次避免互相覆盖")
+    sp.add_argument("--export-loss-masks", action="store_true",
+                    help="只检测并导出 masks_loss/（255=正常 loss，0=屏蔽文字），不改原图")
     _apply(sp)
 
     sp = add("text-rollback", "把 text 阶段修补过的图从 orig_text/ 恢复成修补前（撤销不可逆的误检修补）")
@@ -284,6 +286,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--shuffle-tags", action="store_true",
                     help="开启标签洗牌 + caption_tag_dropout_rate=0.1；自动关闭 TE Cache"
                          "（训练器要求三者互斥，不能同时缓存）")
+    sp.add_argument("--masked-loss", action="store_true",
+                    help="启用训练器 masked_loss：读取 <dataset>/masks_loss/ 并在 "
+                         "stage1 写 masked_loss=true、subset 写 conditioning_data_dir")
     sp.add_argument("--nl-mode", action="store_true",
                     help="Tags + NL 混合模式：keep_tokens_separator=\"|||\"，洗牌只动标签段；"
                          "自动关闭 TE Cache")
@@ -381,7 +386,7 @@ def _dataset_facts(ds) -> dict:
         reports.append({"name": name, "rows": rows, "modified": modified})
     reports.sort(key=lambda row: row["modified"], reverse=True)
 
-    skip = {"00_raw", "thumbs", "masks", "orig_text"}
+    skip = {"00_raw", "thumbs", "masks", "orig_text", "masks_loss"}
     buckets = []
     bucket_images = 0
     bucket_captions = 0
@@ -907,8 +912,10 @@ def main(argv: list[str] | None = None) -> int:
                          detect_only=args.detect_only, inpaint_only=args.inpaint_only,
                          keep_masks=True if args.keep_masks else None,
                          work_set=_work_set(args),
-                         masks_tag=args.masks_tag)
-        _mark(ds, "text", _applied(args) and not args.detect_only)
+                         masks_tag=args.masks_tag,
+                         export_loss_masks=args.export_loss_masks)
+        _mark(ds, "text", _applied(args) and not args.detect_only
+              and not args.export_loss_masks)
         return 0
 
     if cmd == "text-rollback":
@@ -1028,7 +1035,8 @@ def main(argv: list[str] | None = None) -> int:
                             min_bucket_reso=args.min_bucket_reso,
                             max_bucket_reso=args.max_bucket_reso,
                             bucket_reso_steps=args.bucket_reso_steps,
-                            shuffle_tags=args.shuffle_tags, nl_mode=args.nl_mode)
+                            shuffle_tags=args.shuffle_tags, nl_mode=args.nl_mode,
+                            masked_loss=args.masked_loss)
         _mark(ds, "config", _applied(args))
         return 0
 

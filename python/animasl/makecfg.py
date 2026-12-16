@@ -167,7 +167,8 @@ def collect_subsets(ds, subdirs: list[str] | None, base: Path | None = None,
     for p in sorted(base.iterdir()) if base.exists() else []:
         # 00_raw 是下载暂存区（`rename` 会把图搬进图桶），两边都数会凭空翻倍。
         # 图桶统一走 ds.bucket_dirs()：跳过 `_`/`.` 前缀、thumbs、masks，且要求真的含图。
-        if p.is_dir() and not p.name.startswith(("_", ".")) and p.name not in ("meta", "00_raw"):
+        if p.is_dir() and not p.name.startswith(("_", ".")) and \
+                p.name not in ("meta", "00_raw", "masks_loss"):
             n = len([f for f in p.iterdir() if f.suffix.lower() in curate.IMG_EXTS])
             if n:
                 out.append({"name": p.name, "path": p, "count": n})
@@ -223,7 +224,8 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
          allow_out_of_band: bool = False,
          min_bucket_reso: int = 640, max_bucket_reso: int = 0,
          bucket_reso_steps: int = 64,
-         shuffle_tags: bool = False, nl_mode: bool = False) -> dict:
+         shuffle_tags: bool = False, nl_mode: bool = False,
+         masked_loss: bool = False) -> dict:
     kind = kind if kind in KINDS else "style"
     k = KINDS[kind]
     total = sum(s["count"] for s in subsets)
@@ -336,6 +338,9 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
         "epochs_note": ep_note,
         "auto_repeats_note": auto_repeats_note,
         "shuffle_tags": bool(shuffle_tags), "nl_mode": bool(nl_mode),
+        "masked_loss": bool(masked_loss),
+        "masks_loss_dir": ((Path(ds.root) / "masks_loss").as_posix()
+                           if ds is not None else ""),
     }
 
 
@@ -385,6 +390,7 @@ flash_attn = true
 max_data_loader_n_workers = 0
 persistent_data_loader_workers = false
 seed = 42
+{f"masked_loss = true" if p.get('masked_loss') else ""}
 
 [anima_arguments]
 timestep_sample_method = "logit_normal"
@@ -435,6 +441,19 @@ def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
             f'image_dir = "{s["path"].as_posix()}"',
             f'num_repeats = {p["repeats"].get(s["name"], 1)}',
         ]
+        if p.get("masked_loss"):
+            masks_root = Path(p.get("masks_loss_dir") or "")
+            has_mask = False
+            try:
+                has_mask = any(
+                    (masks_root / f"{img.stem}.png").is_file()
+                    for img in Path(s["path"]).iterdir()
+                    if img.is_file() and img.suffix.lower() in curate.IMG_EXTS
+                )
+            except OSError:
+                has_mask = False
+            if has_mask:
+                lines.append(f'conditioning_data_dir = "{masks_root.as_posix()}"')
     return "\n".join(lines) + "\n"
 
 
@@ -499,6 +518,7 @@ def _rationale(p: dict, name: str, cfg_dir: Path) -> str:
 - 保存间隔：每 **{p['save_every_n_epochs']}** epoch（≈{p['save_every_n_epochs'] * p['steps_per_epoch']:.0f} steps）
 - 分辨率：{p['resolution']}（bucket {min_bres}~{max_bres}，step {step_bres}，不上采样），batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}
 - 文本编码：{('shuffle_caption=true / caption_tag_dropout_rate=0.1 / TE Cache=off' + ('（NL 模式，keep_tokens_separator=|||）' if p.get('nl_mode') else '')) if (p.get('shuffle_tags') or p.get('nl_mode')) else 'shuffle_caption=false / TE Cache=on'}
+- 损失遮罩：{'masked_loss=true（masks_loss/，255=正常 loss / 0=屏蔽文字）' if p.get('masked_loss') else '未启用（默认全图计算 loss）'}
 - 触发词：{p['trigger'] or '（未设置——记得在 caption 里置首）'}
 
 | subset | 图片数 | repeats | 有效样本 |
@@ -683,6 +703,28 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
         if zombie:
             lines.append("          post_count=0：" + ", ".join(zombie[:12])
                          + (" …" if len(zombie) > 12 else ""))
+        token_stats = wash.token_budget_stats(ds)
+        token_label = ("Qwen3 tokenizer" if token_stats["source"] == "tokenizer"
+                       else "字符/词数估算（未找到 Qwen3 tokenizer）")
+        lines.append(f"token     {token_label}：最长 {token_stats['max']}"
+                     f"（{token_stats['max_file'] or '-'}）；"
+                     f">512 {len(token_stats['over'])} 张；>450 {len(token_stats['near'])} 张")
+        if token_stats["over"]:
+            lines.append("          ⚠️ 超过 512 token：" + ", ".join(token_stats["over"][:8])
+                         + (" …" if len(token_stats["over"]) > 8 else ""))
+        if token_stats["source"] != "tokenizer":
+            lines.append("          -> 把 Qwen3 tokenizer 放到 <models_dir>/text_encoders/<模型>/ "
+                         "可做精确校验（当前是保守估算）")
+        if p.get("masked_loss"):
+            lines.append(f"masked    true（masks_loss {p.get('masked_loss_count', 0)} 张；"
+                         "255=正常 loss，0=屏蔽文字区域）")
+            missing = p.get("count", 0) - int(p.get("masked_loss_count", 0))
+            if missing > 0:
+                lines.append(f"          ⚠️ 仍有 {missing} 张图没有对应掩膜；"
+                             "训练器可能因 conditioning 图缺失报错")
+        elif p.get("masked_loss_count"):
+            lines.append(f"masked    false（检测到 {p['masked_loss_count']} 张 masks_loss；"
+                         "要启用请加 --masked-loss）")
     except Exception as exc:                      # 体检归体检，别挡住出配置
         lines.append(f"（caption/标签体检跳过：{exc}）")
 
@@ -808,7 +850,8 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
                 keep_backups: int | None = None,
                 min_bucket_reso: int = 640, max_bucket_reso: int = 0,
                 bucket_reso_steps: int = 64,
-                shuffle_tags: bool = False, nl_mode: bool = False) -> dict:
+                shuffle_tags: bool = False, nl_mode: bool = False,
+                masked_loss: bool = False) -> dict:
     name = name or ds.name
     cfg = ds.cfg
     base = Path(dataset_dir) if dataset_dir else ds.root
@@ -837,7 +880,21 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
              allow_out_of_band=allow_out_of_band,
              min_bucket_reso=min_bucket_reso, max_bucket_reso=max_bucket_reso,
              bucket_reso_steps=bucket_reso_steps,
-             shuffle_tags=shuffle_tags, nl_mode=nl_mode)
+             shuffle_tags=shuffle_tags, nl_mode=nl_mode, masked_loss=masked_loss)
+    masks_dir = ds.root / "masks_loss"
+    mask_count = 0
+    try:
+        mask_count = sum(1 for pth in masks_dir.iterdir()
+                         if pth.is_file() and pth.suffix.lower() == ".png")
+    except OSError:
+        mask_count = 0
+    p["masked_loss_count"] = mask_count
+    if masked_loss and mask_count == 0:
+        print(f"[makecfg] ! --masked-loss 已开启，但 {masks_dir} 里没有 PNG 掩膜；"
+              "训练器可能因缺 conditioning 图报错")
+    elif not masked_loss and mask_count:
+        print(f"[makecfg] ℹ️ 检测到 {mask_count} 张 masks_loss 掩膜；"
+              "要启用损失遮罩请加 --masked-loss")
     if not repeats_note and p.get("auto_repeats_note"):
         repeats_note = p["auto_repeats_note"]
     p["repeats_note"] = repeats_note

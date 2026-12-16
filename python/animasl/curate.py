@@ -30,7 +30,7 @@ IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"}
 ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz"}
 
 # 数据集自己的保留目录：import 不会递归进去（它们是流水线的产物，不是素材）
-RESERVED_DIRS = {"00_raw", "images", "_pipeline", "_excluded", "thumbs", "masks"}
+RESERVED_DIRS = {"00_raw", "images", "_pipeline", "_excluded", "thumbs", "masks", "masks_loss"}
 
 try:
     from PIL import Image, ImageOps

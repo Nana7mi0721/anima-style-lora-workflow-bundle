@@ -888,7 +888,114 @@ def estimate_token_count(text: str) -> int:
     return max(0, cjk * 2 + words + punct)
 
 
-def validate(line: str, rules: dict, tag_count: int, td=None) -> list[str]:
+_TOKENIZER_CACHE: dict[str, object | None] = {}
+
+
+def find_qwen_tokenizer(cfg) -> Path | None:
+    """Locate a local Qwen3 tokenizer directory (no network).
+
+    Search order: ``$ANIMASL_QWEN_TOKENIZER`` -> ``<models_dir>/text_encoders``
+    (itself or one level below) -> ``<models_dir>``.  Missing tokenizer is not an
+    error: callers fall back to :func:`estimate_token_count`.
+    """
+    explicit = os.environ.get("ANIMASL_QWEN_TOKENIZER")
+    roots: list[Path] = []
+    if explicit:
+        p = Path(explicit)
+        roots.append(p.parent if p.is_file() else p)
+    try:
+        models = Path(cfg.models_dir)
+        roots.extend([models / "text_encoders", models])
+    except Exception:
+        pass
+    for root in roots:
+        try:
+            if root.is_file() and root.name == "tokenizer.json":
+                return root.parent
+            if not root.is_dir():
+                continue
+            if (root / "tokenizer.json").is_file():
+                return root
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and (child / "tokenizer.json").is_file():
+                    return child
+        except OSError:
+            continue
+    return None
+
+
+def load_qwen_tokenizer(cfg):
+    """Return ``(tokenizer, path)``; ``(None, "")`` when unavailable."""
+    path = find_qwen_tokenizer(cfg)
+    if path is None:
+        return None, ""
+    key = str(path)
+    if key in _TOKENIZER_CACHE:
+        return _TOKENIZER_CACHE[key], key
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            str(path), local_files_only=True, trust_remote_code=True)
+        _TOKENIZER_CACHE[key] = tokenizer
+        return tokenizer, key
+    except Exception as exc:
+        print(f"[wash] ⚠️ Qwen3 tokenizer 加载失败（{path}）：{type(exc).__name__}: {exc}；"
+              "退化为字符/词数估算")
+        _TOKENIZER_CACHE[key] = None
+        return None, key
+
+
+def caption_token_counter(cfg):
+    """Return ``(counter, source_label, tokenizer_path)``.
+
+    ``counter(text) -> (token_count, source)`` with source ``"tokenizer"`` or
+    ``"estimate"``.  Loading happens once per process and is cached.
+    """
+    tokenizer, path = load_qwen_tokenizer(cfg)
+    if tokenizer is not None:
+        def _counter(text: str) -> tuple[int, str]:
+            encoded = tokenizer(text, add_special_tokens=True)
+            return len(encoded.get("input_ids") or []), "tokenizer"
+
+        return _counter, "tokenizer", path
+
+    def _estimate(text: str) -> tuple[int, str]:
+        return estimate_token_count(text), "estimate"
+
+    return _estimate, "estimate", path
+
+
+def token_budget_stats(ds, work_set=None) -> dict:
+    """Scan all captions and report the token-budget picture for preflight."""
+    counter, source, tokenizer = caption_token_counter(ds.cfg)
+    files = ds.work_images(work_set) or ds.raw_images()
+    rows: list[tuple[int, str]] = []
+    for image in files:
+        txt = image.with_suffix(".txt")
+        if not txt.exists():
+            continue
+        try:
+            text = txt.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        count, _ = counter(text)
+        rows.append((count, image.name))
+    rows.sort(key=lambda item: item[0], reverse=True)
+    limit = 512
+    return {
+        "source": source,
+        "tokenizer": tokenizer,
+        "count": len(rows),
+        "max": rows[0][0] if rows else 0,
+        "max_file": rows[0][1] if rows else "",
+        "over": [name for count, name in rows if count > limit],
+        "near": [name for count, name in rows if 450 < count <= limit],
+    }
+
+
+def validate(line: str, rules: dict, tag_count: int, td=None,
+             token_counter=None) -> list[str]:
     issues: list[str] = []
     if "\n" in line:
         issues.append("multi-line")
@@ -922,11 +1029,17 @@ def validate(line: str, rules: dict, tag_count: int, td=None) -> list[str]:
     if tag_count > int(rules.get("max_tags", 45)):
         issues.append(f"too-many-tags({tag_count})")
     limit = int(rules.get("max_caption_tokens", 512) or 512)
-    estimate = estimate_token_count(line)
+    if token_counter is not None:
+        estimate, token_source = token_counter(line)
+    else:
+        estimate, token_source = estimate_token_count(line), "estimate"
+    warn_at = int(rules.get("token_warn_tokens", 450) or 450)
     if estimate > limit:
-        issues.append(f"token-budget({estimate}>{limit})")
-    elif estimate >= int(limit * float(rules.get("token_warn_ratio", 0.9) or 0.9)):
-        issues.append(f"token-budget-near({estimate}/{limit})")
+        name = "token-overflow" if token_source == "tokenizer" else "token-budget"
+        issues.append(f"{name}({estimate}>{limit})")
+    elif estimate > warn_at:
+        name = "token-near" if token_source == "tokenizer" else "token-budget-near"
+        issues.append(f"{name}({estimate}/{limit})")
     for part in (t.strip() for t in tag_part.split(",")):
         if part and is_negative(part, rules, td):
             issues.append(f"banned-tag({part})")
@@ -948,7 +1061,8 @@ def validate(line: str, rules: dict, tag_count: int, td=None) -> list[str]:
 # 其余（冲突族、以后新加的提示）一律 warn：宁可漏报成提示，也别把误报算成硬约束。
 _ERROR_ISSUES = (
     "multi-line", "uppercase", "leading-comma", "double-space", "underscore-form",
-    "comma-space", "non-ascii", "weight-syntax", "escaped-parenthesis", "token-budget",
+    "comma-space", "non-ascii", "weight-syntax", "escaped-parenthesis",
+    "token-budget", "token-overflow",
     "too-few-tags", "too-many-tags", "banned-tag",
     "bom", "trailing-newline", "trailing-punctuation", "banned-residue",
     "missing-caption", "trigger-not-first", "trigger-twice", "trigger-has-space",
@@ -1868,6 +1982,7 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
     """Audit every caption against the hard constraints (§3) and the rules."""
     rules = load_rules(ds)
     td = dicts.load(ds.cfg)
+    token_counter, token_source, tokenizer_path = caption_token_counter(ds.cfg)
     trigger = resolve_trigger(ds, trigger)
     files = ds.work_images(work_set) or ds.raw_images()
     if sample and sample > 0 and len(files) > sample:
@@ -1891,7 +2006,8 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
         text = txt.read_text(encoding="utf-8", errors="replace") if txt.exists() else ""
         tags, nlp = parse_caption(text)
         issues = validate(text.rstrip("\r\n"), rules,
-                          len([t for t in tags if not t.startswith("@")]), td)
+                          len([t for t in tags if not t.startswith("@")]), td,
+                          token_counter=token_counter)
         if not text:
             issues.append("missing-caption")
         # mignon D1：校验触发词不能含空格（含空格会导致训练器隐形分裂成两个触发词）
@@ -1969,6 +2085,27 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
         top = sorted(unknown_all.items(), key=lambda kv: -kv[1])[:15]
         print(f"[verify] 词典中不存在的标签 {len(unknown_all)} 种，出现最多的："
               + ", ".join(f"{k}({v})" for k, v in top))
+    token_counts: list[tuple[int, str]] = []
+    for f in files:
+        txt = f.with_suffix(".txt")
+        if not txt.exists():
+            continue
+        try:
+            count, _ = token_counter(txt.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        token_counts.append((count, f.name))
+    if token_counts:
+        token_counts.sort(reverse=True)
+        over = [name for count, name in token_counts if count > 512]
+        near = [name for count, name in token_counts if 450 < count <= 512]
+        label = (f"Qwen3 tokenizer（{tokenizer_path}）" if token_source == "tokenizer"
+                 else "字符/词数估算（未找到 Qwen3 tokenizer）")
+        print(f"[verify] token 预算：{label}；最长 {token_counts[0][0]}"
+              f"（{token_counts[0][1]}）；>512 {len(over)} 张；>450 {len(near)} 张")
+        if token_source != "tokenizer":
+            print("         -> 把 Qwen3 tokenizer（tokenizer.json / tokenizer_config.json / "
+                  "vocab.json / merges.txt）放到 <models_dir>/text_encoders/<模型>/ 可精确校验")
     # 水印区一致性（§8.1「与视觉台账逐张一致」）：修补过的图不该再有标识标签；
     # 反过来**不能**做恒定断言（指南明确警告过：只有大部分图有水印），所以只在
     # 「同批未修补图里过半都标了 watermark」时，才把没标的列出来提醒看图确认。

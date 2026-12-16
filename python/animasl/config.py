@@ -17,7 +17,7 @@ CONFIG_FILE = BUNDLE_ROOT / "animasl.config.json"
 
 IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 # 这些根目录下的子目录永远不算图桶：00_raw 是原始素材，thumbs/masks 是派生物
-BUCKET_SKIP = frozenset({"00_raw", "thumbs", "masks", "orig_text"})
+BUCKET_SKIP = frozenset({"00_raw", "thumbs", "masks", "orig_text", "masks_loss"})
 
 
 def _has_images(path: Path) -> bool:
