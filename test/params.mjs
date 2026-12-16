@@ -108,6 +108,16 @@ check(shuffleArgv.includes('--shuffle-tags') && shuffleArgv.includes('--nl-mode'
 shuffleArgv = argvOf({ stage: 'wash', dataset: 'd', nlMode: true })
 check(shuffleArgv.includes('--nl-mode'), 'wash nlMode 下发')
 
+// WO-16：新增阶段/开关的 argv 契约
+let woArgv = argvOf({ stage: 'autotag', dataset: 'd', onlyMissing: false })
+check(woArgv.includes('--no-only-missing'), `autotag onlyMissing:false 下发（${woArgv.join(' ')}）`)
+woArgv = argvOf({ stage: 'autotag', dataset: 'd', onlyMissing: true })
+check(!woArgv.includes('--no-only-missing'), 'autotag onlyMissing:true 不下发反向开关')
+woArgv = argvOf({ stage: 'text', dataset: 'd', exportLossMasks: true })
+check(woArgv.includes('--export-loss-masks'), 'text exportLossMasks 下发')
+woArgv = argvOf({ stage: 'makecfg', dataset: 'd', maskedLoss: true })
+check(woArgv.includes('--masked-loss'), 'makecfg maskedLoss 下发')
+
 // ---- 3. 工具声明 vs STAGE_PARAMS -------------------------------------------
 
 const defs = new Map()

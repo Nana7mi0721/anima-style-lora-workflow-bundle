@@ -207,6 +207,36 @@ run_quiet(wash_mod.cmd_wash, ds, apply=True)
 check("multicolored hair" in caption_of("0004"),
       "放行之后 wash 也保留 multicolored hair")
 
+# --- 5. WO-13：Qwen3 tokenizer 分支与估算回退 -------------------------------
+
+class _FakeQwenTokenizer:
+    def __call__(self, text, add_special_tokens=True):
+        n = 600 if len(text) > 10 else 3
+        return {"input_ids": list(range(n))}
+
+
+_orig_loader = wash_mod.load_qwen_tokenizer
+wash_mod.load_qwen_tokenizer = lambda cfg: (_FakeQwenTokenizer(), "fake-qwen")
+try:
+    counter, source, path = wash_mod.caption_token_counter(ds.cfg)
+    check(source == "tokenizer" and path == "fake-qwen",
+          f"有 tokenizer 时走真实分支（{source} / {path}）")
+    check(counter("a long caption text")[0] == 600,
+          "tokenizer 分支按 input_ids 长度计数")
+    stats = wash_mod.token_budget_stats(ds)
+    check(stats["source"] == "tokenizer" and stats["max"] == 600 and len(stats["over"]) > 0,
+          f"token_budget_stats 报出超 512 的文件（max={stats['max']}, over={len(stats['over'])}）")
+finally:
+    wash_mod.load_qwen_tokenizer = _orig_loader
+
+wash_mod.load_qwen_tokenizer = lambda cfg: (None, "")
+try:
+    counter, source, _ = wash_mod.caption_token_counter(ds.cfg)
+    check(source == "estimate" and counter("abcdefghij")[1] == "estimate",
+          "缺 tokenizer 时退化为字符/词数估算")
+finally:
+    wash_mod.load_qwen_tokenizer = _orig_loader
+
 # --- 收尾 -------------------------------------------------------------------
 
 if KEEP:
