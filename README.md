@@ -467,13 +467,13 @@ danbooru 在 Cloudflare 后面，而它的规则大致是「**Chrome UA + 非浏
 |---|---|---|
 | `requests` | 任意 | **403** `<title>Just a moment...</title>` |
 | `curl` | 默认 UA | **200** 真 JSON |
-| `curl` | `animasl/0.1 (+curl)` | **200** 真 JSON |
+| `curl` | `animasl/0.2 (+curl)` | **200** 真 JSON |
 | `curl` | `Chrome/126 …` | **403** 挑战页 |
 
 所以：`net.py` 在 `requests` 拿到 403/503 且正文像挑战页时，**自动改用 curl 子进程重放**
 （代理、`-u login:key`、Referer、按主机过滤的 cookie 都跟着转过去；图片下载同理，
 `cdn.donmai.us` 也是 requests 403 / curl 200）。curl 侧**一律用自报家门的 UA**
-（`curl_user_agent` 配置项，默认 `animasl/0.1 (+curl)`）——**别填浏览器 UA**，
+（`curl_user_agent` 配置项，默认 `animasl/0.2 (+curl)`）——**别填浏览器 UA**，
 那正好触发拦截。可用 `ANIMASL_NO_CURL=1` 关掉兜底、`ANIMASL_CURL` / `ANIMASL_CURL_UA` 覆盖。
 
 直连 danbooru 是连不上的（GFW，`ConnectTimeout`），所以它和 `cdn.donmai.us` 都写进了

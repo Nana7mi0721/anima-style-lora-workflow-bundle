@@ -383,7 +383,7 @@ CURL_BIN = os.environ.get("ANIMASL_CURL", "curl")
 # "Chrome UA + 非浏览器 TLS 指纹 = 机器人" —— 实测同一代理下，带 Chrome UA 的
 # curl 一样吃 403 "Just a moment..."，而 curl 默认 UA / 自报家门 UA 都是 200。
 # 想换：设 ANIMASL_CURL_UA，或配置项 curl_user_agent。
-CURL_UA = os.environ.get("ANIMASL_CURL_UA", "animasl/0.1 (+curl)")
+CURL_UA = os.environ.get("ANIMASL_CURL_UA", "animasl/0.2 (+curl)")
 _CHALLENGE_MARKERS = ("just a moment", "cf-chl", "cf_chl", "attention required",
                       "enable javascript and cookies", "checking your browser")
 _curl_ok: bool | None = None
