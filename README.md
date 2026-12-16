@@ -188,6 +188,8 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 
 现在：**根下任何含图的子目录都自动算图桶**（跳过 `_`/`.` 前缀与 `00_raw`/`thumbs`/`masks`/`orig_text`；空目录不算），`images/` 排在最前。所有阶段默认扫全部桶，caption 与图**同目录**；只想处理某个子集就传 `workSet:"clean,watermark"`，给错名字会报错并列出自动发现的桶。`makecfg` 另外按内容指纹跨桶去重（硬链接/副本只算一次），整桶都是副本时跳过并说明。
 
+`protect/`（或 `reg/` / `protect_slice/` / `regularization/`）是**无触发词保护切片**专用桶：`wash` 不往里插触发词、`verify` 不查触发词位置、`makecfg` 固定该桶 `num_repeats=1`，用来放 20%~25% 不带 `@my_style` 的干净插画，防止画风 LoRA 压死底模原生 `@artist`。桶名可在 `_pipeline/wash_rules.json` 的 `protect_buckets` 里改。
+
 **根目录散图**（直接躺在数据集根下、不属于任何子目录的裸图）**不算图桶**——所以几百张成品如果直接 dump 在根目录，工具同样会 `images=0`、`makecfg` 直接「没有找到任何图片」。现在 `anima_status` / `anima_doctor` / `makecfg` 的 `preflight.txt` 都会先报一行「根目录散图 N 张未识别」，避免再被无视；`00_raw` 与所有图桶都为空时，`rename --apply` 会把这些散图**当作待整理素材直接并入 `images/` 并编号**（dry-run 只预演，同名 `.txt` 边车跟着搬）。有图桶时则只警告、不擅自搬动。
 
 | stage | 工具参数要点 | 产出 |
@@ -203,14 +205,14 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 | `text` | `warnRatio`(0.08)、`dropRatio`(0.30)、`patchSmall`、`thresholds`、`dilate`(6)、`keepMasks` | `masks/`（修补成功后清掉本次用过的）、`text_report.csv`；修补后自动把 `wash` 标 stale |
 | `text-rollback` | `names`（只恢复这几张，省略则全部） | 从 `_pipeline/orig_text/` 把修补前的原图搬回去。**`text --apply` 是不可逆的**——RF-DETR 会把纯白 censor bar（平坦色块）与裸露皮肤/肢体（抬起的小腿＋黑高跟鞋）误当文字，LaMa 一补就回不去；这是唯一的后路，恢复后自动把 `wash` 标 stale |
 | `rename` | `start`(1)、`digits`(4)、`move`、`workSet` | 桶内就地重排、跨桶编号连续；`<桶>/0001.ext` + `rename_map.csv`（只追加，带 `bucket` 列）+ `per_image.json` |
-| `wash` | `trigger`、`rules`、`minTags`/`maxTags`、`prefer`(A\|C)、`dropMarks`、`refreshBooru`(只忽略手删名单)、`refreshSource`(最狠：连手删名单都不看)、`keepSnapshots`、`noImages`、`workSet` | 每个图桶里的 `NNNN.txt` + `wash_report.csv` + `review_todo.csv` + `wash_diff.csv`（本次 vs 上次改了哪些）+ `captions_prev/` 快照（留 1 代） |
+| `wash` | `trigger`、`rules`、`minTags`/`maxTags`、`prefer`(A\|C)、`dropMarks`、`refreshBooru`(只忽略手删名单)、`refreshSource`(最狠：连手删名单都不看)、`nlMode`、`keepSnapshots`、`noImages`、`workSet` | 每个图桶里的 `NNNN.txt` + `wash_report.csv` + `review_todo.csv` + `wash_diff.csv`（本次 vs 上次改了哪些）+ `captions_prev/` 快照（留 1 代）；形态闸门含 `, ` 空格 / non-ascii / weight-syntax / escaped-parenthesis / 512 token 预算 |
 | `review-list` / `apply-review` | `payload` | 看图必答字段的往返 |
 | `fix-caption` | `name`(必填)、`add`/`remove`/`set` 三选一 | 只改点名的那一张 caption（写盘前留快照，写盘后出 `wash_diff.csv`） |
 | `exclude` | `names`（也支持 `"@清单文件"` 从文件逐行读）、`reason`、`note`；`undo` 按账本搬回原桶、`missing` 事后补账、无参数列清单 | 图 + 同名 txt 移进 `_excluded/<reason>/`，并记进手删账本（重跑 `wash` 不复活） |
 | `verify` | `online`、`sample`、`trigger`、`workSet` | `wash_verify.csv`（含 `severity/errors/warns` 三列，**冲突族算 warn、不计入「违反硬约束」**）；§3 形态 + §9 内容闸门（BANNED 残留、否定式、质量词、人数一致性、**冲突族**、水印区与修补状态一致性、图-txt 配对、触发词位置） |
 | `dict-check` | 不给 `tags` 就查现有 caption（只按逗号切，多词标签不会被拆） | 终端输出：存在 / 别名可归一 / `post_count=0`（幻觉标签）/ 词典外 + 形近候选或同族高频标签，各带"出现在几张图里"；`safe/sensitive/explicit/nsfw` 等**评级词内置白名单**单列一行，不再报「词典里没有」 |
 | `synonyms` | `apply`、`refresh`、`limit` | 从 danbooru 拉一份**活跃别名表**（实测 41,423 条 / 42 页）存成 `tag_aliases`；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 才重拉）。拉一次存下来，之后纯离线 |
-| `makecfg` | `kind`(style/character/object/scene/clothing)、`trigger`、`name`、`subdirs`、`dim`、`lr`、`epochs`、`resolution`、`dedupMode`（`fingerprint`/`content`/`none`）、`phashDistance`、`allowOutOfBand`、`keepBackups` | 四件套 + `resume_<name>.bat` + `preflight.txt`；自动发现图桶 + 跨桶去重；四件套内容没变就不重写、备份按「代」清理（留 1 代），`preflight.txt` 是报告、原地刷新不备份 |
+| `makecfg` | `kind`(style/character/object/scene/clothing)、`trigger`、`name`、`subdirs`、`dim`、`lr`、`epochs`、`resolution`、`dedupMode`（`fingerprint`/`content`/`none`）、`phashDistance`、`allowOutOfBand`、`shuffleTags`、`nlMode`、`keepBackups` | 四件套 + `resume_<name>.bat` + `preflight.txt`；自动发现图桶 + 跨桶去重；`shuffleTags` / `nlMode` 自动关闭 TE Cache，`protect/` 桶 repeats=1；四件套内容没变就不重写、备份按「代」清理（留 1 代），`preflight.txt` 是报告、原地刷新不备份 |
 
 **写盘语义按阶段分三类**（传了不支持的参数会在**执行前**报错，错误里列出该阶段支持的参数）：
 
@@ -343,7 +345,7 @@ koharu 0.83.1 是 GUI-only（CLI 是空的 Cli{}，无 HTTP/MCP），所以直�
 | **口语形→现行形，不是丢弃** | §6.3 的自动打标口语形全部进 `aliases`：`eyes closed→closed eyes`、`mouth open→open mouth`、`from front`/`front view→straight-on`、`back view→from behind`、`side view→from side`、`left side ponytail→side ponytail`、`twin tails→twintails` | 这些是"要修的词形"，不是"要删的词"；词典里查无同义形的（`see through` 18 次、`fate` 8 次、`erect nipples` 1 次）**只报告不猜**，见下 |
 
 - **`original` 是 `category_keep` 里的例外**：danbooru 把它归在 copyright 类，但它不是 IP 系列名而是"原创非二创"的事实陈述；用户自己的 63 张 caption 里 52 张写了它。要跟随 §2.3 的严格读法，把它从 `category_keep` 里删掉即可。
-- **评级词保留**（`safe`/`sensitive`/`questionable`/`explicit`/`nsfw`/`general` + `rating safe` 这类空格形）：指南 §4.3 的官方段 `[quality/meta/year/safety]`「一般不写」，但用户既有数据集整族带评级词，**用户已明确拍板保留**，所以洗标不动它们。它们在 `classify()` 里走独立的 `rating_tags` 表 ⇒ 排在**触发词之后、槽位 1 之前**（就是官方段的位置），并且不会因为「词典查不到」被记进 `unknown`。要恢复 §4.3 的读法，在 `_pipeline/wash_rules.json` 的 `drop_exact_extra` 里列出它们即可。冒号形 `rating:safe` 与 `score_*` 仍按结构性噪声丢弃（不是标签形态，`wash.py` 的 `drop_regex`）。
+- **评级词保留**（`safe`/`sensitive`/`questionable`/`explicit`/`nsfw`/`general` + `rating safe` 这类空格形）：指南 §4.3 的官方段 `[quality/meta/year/safety]`「一般不写」，但用户既有数据集整族带评级词，**用户已明确拍板保留**，所以洗标不动它们。它们在 `classify()` 里走独立的 `rating_tags` 表 ⇒ 排在**触发词之后、槽位 1 之前**（就是官方段的位置），并且不会因为「词典查不到」被记进 `unknown`。`rating:safe` / `rating safe` 这类站点导出形会**归一成裸值 `safe`**（不再当结构性噪声丢弃）；`score_*` 仍按质量词整族丢弃。要恢复 §4.3 的读法，在 `_pipeline/wash_rules.json` 的 `drop_exact_extra` 里列出它们即可。
 - **槽位 2 = 外观着装 + 表情 + 视线，槽位 5 = 光影色调**（§4.1/§4.2，指南明确"旧规则曾把视线放槽位 3，已更正为归槽位 2"）：`looking *` 在 danbooru 里归"构图"组（l1=构图）、`sunlight` 归"背景"组，照 l1 走会分别掉进槽位 6 / 槽位 4 ⇒ `classify()` 里把表情/视线与光影词尾的判定**排在 l1 之前**（光影用**词尾**匹配，避免 `light blue hair` 被误判）。
 - **关系标签归槽位 1**（§8.3「关系标签同归槽位 1」）：`solo focus`/`faceless male`/`bisexual`/`group sex`/`threesome`/`ffm threesome`/`orgy`/`multiple views` 单列成 `relation_tags`，判定排在 `framing_tags`/`sex_tags`/l1 之前——照 l1 走 `solo focus` 会掉进槽位 6、`group sex` 掉进 3、`bisexual`（词典无此词）掉进 0 排到触发词前后。同理把 §8.4 里 l1=身体/表情的性描写词（`cumdrip`/`cum on breasts`/`squirting`/`clitoris`/`large insertion`/`after sex` 等）补进 `sex_tags` 钉在槽位 3。
 - 词典里没有、但同义现行形存在的写法走别名：`bunny girl→playboy bunny`、`gluteal fold→gluteal sulcus`、`aftersex→after sex`。查无同义形的留在 `wash_report.csv` 的 `unknown` 列里报给用户（`verify` 也会列出来），要压制就在 `_pipeline/wash_rules.json` 里加 `alias_extra`。
@@ -379,13 +381,13 @@ wash   →  caption 的来源 A（booru 标签）+ 来源 C（同名 .txt sideca
 - `wash` 有**两个点名报警器**：① "既无来源标签也无既有 caption"（来源链断了）；② "caption 洗完只剩触发词"（来源标签**有**数据，但被整类规则丢光——单画师图源的典型症状，附丢弃理由计数）。`verify` 的 `too-few-tags` 是第三道闸。
 - **反查回来的是权威全集（常见 45~65 条），比"看图精修过的 caption"长得多**：`wash` 会丢光画师/IP/meta 类，但剩下的仍可能超过指南 §9 的 45 条上限（实测一张 63 条源标签丢完还剩 49）。`enrich` 只把超限张数报出来，**不自动裁剪**——按 §2.2 的槽位优先级（人物/服装/动作 > 构图/背景/光影）用 `fix-caption` 往下删才是对的。
 
-`verify` 是**交付前的验收闸门**，按指南 §9 分两层：**形态层**（单行、全小写、无下划线形、` , ` 分隔、无前导逗号、无重复 token、标签数 20~45、触发词唯一且置首、BOM/尾换行/尾标点）与**内容层**（BANNED 令牌零残留＝画师/IP/meta/质量词/文字族/否定式/该换现行形的别名、人数一致性 = `solo` 与 `2girls`/`1boy`/`solo focus` 互斥、图-txt 配对完整含孤儿 `.txt`）。内容层是给"人工编辑过、或别的打标工具写的"caption 兜底的：`wash` 跑完再手改，画师/IP/质量词就会悄悄回来。`--online` 再用 danbooru `search[name_comma]` 复核"词典里没有"的标签是否真实存在（每批 120）。实测在用户的 63 张既有 caption 上查出 23 种残留（`explicit`×30、`sensitive`×17、`nsfw`×15、`blue archive`×9、`(series)`×8、`pantsu→panties`/`garter→garter belt`/`swimsuits→swimsuit` 等别名形）。
+`verify` 是**交付前的验收闸门**，按指南 §9 分两层：**形态层**（单行、全小写、无下划线形、`, ` 逗号后必空格、无前导逗号、无重复 token、非英文/CJK 拦截、加权括号拦截、`\(`/`\)` 转义括号拦截、Qwen3/T5 512 token 预算、标签数 20~45、触发词唯一且置首、BOM/尾换行/尾标点）与**内容层**（BANNED 令牌零残留＝画师/IP/meta/质量词/文字族/否定式/该换现行形的别名、人数一致性 = `solo` 与 `2girls`/`1boy`/`solo focus` 互斥、图-txt 配对完整含孤儿 `.txt`）。内容层是给"人工编辑过、或别的打标工具写的"caption 兜底的：`wash` 跑完再手改，画师/IP/质量词就会悄悄回来。`--online` 再用 danbooru `search[name_comma]` 复核"词典里没有"的标签是否真实存在（每批 120）。实测在用户的 63 张既有 caption 上查出 23 种残留（`explicit`×30、`sensitive`×17、`nsfw`×15、`blue archive`×9、`(series)`×8、`pantsu→panties`/`garter→garter belt`/`swimsuits→swimsuit` 等别名形）。
 
 ## 训练配置：四件套 + preflight.txt
 
-`makecfg` 依据用户自己的《Anima_LoRA_调参指南》决策表：Rank–LR 联动（风格 100+ 张 → dim 32 / lr 5e-5~8e-5）、曝光量算 steps、差异化 repeat、显存档。
+`makecfg` 依据用户自己的《Anima_LoRA_调参指南》+ Anima Base v1.0 调研文档：Rank–LR 联动（风格 100+ 张 → dim 32；默认 **lr 2e-5** 起步，外溢再降 1e-5）、曝光量算 steps、差异化 repeat、显存档。
 
-生成物严格不含 Anima 无效参数（`noise_offset`、`min_snr_gamma`），`shuffle_caption` 恒 false（`cache_text_encoder_outputs=true` 时 trainer 强制要求），`network_module` 恒 `networks.lora_anima`。默认 `resolution=[1280,1280]`（与既有 11 个可跑配置一致；8GB OOM 时退 1024）。
+生成物严格不含 Anima 无效参数（`noise_offset`、`min_snr_gamma`）；默认 `shuffle_caption=false` + TE Cache 开着，传 `shuffleTags`（纯标签洗牌）或 `nlMode`（`|||` 分隔 Tags+NL）时自动切到 `shuffle_caption=true` / `caption_tag_dropout_rate=0.1` 并关闭 `cache_text_encoder_outputs`（trainer 强制互斥），`network_module` 恒 `networks.lora_anima`。默认 `resolution=[1280,1280]`（与既有 11 个可跑配置一致；8GB OOM 时退 1024）。
 
 每次还会写一份 **`preflight.txt`**（开跑前的体检单）：图片数与各子集 repeats、caption 合规率（标签数 min/avg/max、<20 / >45 计数、触发词不在首位）、**词典外与 `post_count=0` 的标签清单**、rank/LR/epochs→steps/save_every 的推导过程、分辨率与 batch，以及**与上一版配置的逐字段差异**（首版没有旧文件时不输出差异段）。差异段现在是真逐键 diff 两份 toml（stage1 + dataset 的 `[[datasets.subsets]]`），「10 个桶改成 7 个桶」这种变化能看出来；标签统计也从工作集 caption 现数，不再从空的中间表读出恒 0。这样"这版配置为什么这么写、跟上次差在哪"不用再翻聊天记录。
 

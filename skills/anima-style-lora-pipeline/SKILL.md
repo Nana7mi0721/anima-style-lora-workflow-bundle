@@ -37,6 +37,10 @@ description: Anima 风格 LoRA 数据集流水线的总纲：阶段顺序与推�
 
 `text` / `text-rollback` 与 `rename` **也认图桶**：前两者的工作集是 `work_images(workSet) or raw_images()`（图桶优先——桶布局下 `images/` 经常是空的，只扫 `00_raw` 会一张都找不到）；`rename` 在 `00_raw/` 还有待整理的图时把它们搬进 `images/`，`00_raw/` 空了就在**桶内就地重排、不跨桶搬文件**，编号**跨桶连续**（`clean 0001…0109`、`watermark 0110…0142`）——因为 `thumbs/`、`masks/`、`orig_text/` 都按 stem 扁平命名，各桶从 0001 重号会互相踩。`rename_map.csv` 多一列 `bucket`，只想重排某个桶就传 `workSet:"clean"`。**根目录散图**（直接躺在数据集根下、不在任何图桶里的裸图）对 `discover_buckets` 隐形——`anima_status` / `anima_doctor` / `makecfg` 的 preflight 现在都会报「根目录散图 N 张未识别」；`00_raw` 与所有图桶都为空时，`rename` 会把这些散图**当作待整理素材直接并入 `images/`**（dry-run 只预演，`apply` 才搬，同名 `.txt` 边车跟着走）。
 
+### 保护切片：`protect/` / `reg/`（无触发词）
+
+Anima 过拟合会压死底模原生 `@artist`。建议把 20%~25% 的干净、内容多样的无关二次元插画放进 `protect/`（或 `reg/`、`protect_slice/`、`regularization/`）桶：`wash` 自动**不插触发词**，`verify` 不查触发词位置，`makecfg` 自动把该桶 `num_repeats` 固定为 **1**。保护切片的 caption 仍要详实打标，只是不加 `@my_style`；桶名可在 `wash_rules.json` 的 `protect_buckets` 里改。
+
 ### 差分家族与 `diff<k>` 桶（families）
 
 一张画常出 3~15 个差分（表情、服装、裁切），同一族的图内容几乎全同，repeats 必须按「族」摊而不是按张数硬堆。`families` 阶段把这件事固化成一条命令：
@@ -128,7 +132,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | text | `anima_stage(stage:"text", dataset:"X")` → `apply:true` | 图桶（`workSet` 限定；没有桶才用 `00_raw/`，`includeImages:true` 已退役） | 修补后的图 + text_report.csv + `masks/`（成功后清掉本次用过的） | **⚠️ 修补不可逆**：apply 就地改写图片（修补前备份在 `_pipeline/orig_text/`），并让 `wash` 及之后全部失效。要留掩膜重跑 `--inpaint-only` 就传 `keepMasks:true` |
 | text-rollback | `anima_stage(stage:"text-rollback", dataset:"X")` → `apply:true`（`names` 只恢复某几张） | 图桶 | 用 `_pipeline/orig_text/` 里的原图覆盖回去；恢复后 `wash` 及之后全部标 stale | **text 补坏了的唯一后路**。RF-DETR 会把纯白 censor bar（大面积平坦色块）与裸露皮肤/肢体（抬起的小腿＋黑高跟鞋）误判成文字，LaMa 一补就不可逆——真实使用里那两张是人工重下原始字节救回来的，其实备份一直躺着。所以跑 `text --apply` 前先 `detectOnly:true` + 看图确认 |
 | rename | `anima_stage(stage:"rename", dataset:"X", apply:true)`；`workSet:"clean"` 只重排某个桶 | `00_raw/` 或图桶 | 桶内 `0001.ext`（**编号跨桶连续**）+ rename_map.csv（多一列 `bucket`）+ per_image.json | `rename_map.csv` **只追加**（按 `old_name` 去重，本次为准）+ 本批快照；预演只写 `rename_map.preview.csv`，不碰权威表；同名 `.txt` 边车跟着搬 |
-| wash | `anima_stage(stage:"wash", dataset:"X", trigger:"@xxx")` → `apply:true` | 图桶里的 `*.txt` + raw_posts.jsonl（经 rename_map 的 `old_name` 回查） | 每个桶里的 `NNNN.txt` + wash_report.csv + review_todo.csv + wash_diff.csv + captions_prev/（留 1 代） | 覆盖 caption（**幂等**：同输入重跑结果一致）。默认不复活人工删掉的图源标签（`refreshBooru` / `refreshSource` 逐级放宽）；写盘前自动快照（内容没变就不新建，`keepSnapshots:0` 可完全不留）、写盘后出本次 vs 上次的差异 |
+| wash | `anima_stage(stage:"wash", dataset:"X", trigger:"@xxx")` → `apply:true` | 图桶里的 `*.txt` + raw_posts.jsonl（经 rename_map 的 `old_name` 回查） | 每个桶里的 `NNNN.txt` + wash_report.csv + review_todo.csv + wash_diff.csv + captions_prev/（留 1 代） | 覆盖 caption（**幂等**：同输入重跑结果一致）。默认不复活人工删掉的图源标签（`refreshBooru` / `refreshSource` 逐级放宽）；写盘前自动快照（内容没变就不新建，`keepSnapshots:0` 可完全不留）、写盘后出本次 vs 上次的差异。形态闸门除单行/小写/下划线/标签数外，还查 **`, ` 逗号空格 / non-ascii / weight-syntax / escaped-parenthesis / 512 token 预算**；`kind=style` 自动剥离 `style_tags_drop` 里的画风/媒介词；`--nl-mode` 用 `\|\|\|` 分隔 Tags+NL |
 | review-list | `anima_stage(stage:"review-list", dataset:"X")` | wash_report.csv | review_todo.csv | 覆盖清单 |
 | apply-review | `anima_stage(stage:"apply-review", dataset:"X", payload:"...json", apply:true)` | 视觉子代理的补标 JSON | 回填后的 caption | 覆盖这些图的 caption；触发词从 manifest 取（不会丢）；`item.remove` 里的标签进人工删除名单 |
 | fix-caption | `anima_stage(stage:"fix-caption", dataset:"X", name:"0007", add:"…", apply:true)` | `<桶>/<stem>.txt` | 改好的 caption | **只动点名目标（支持批量 `names` 区间/通配）**：默认重跑 wash 规则链（若规则链额外改动了其他标签会醒目告警）；**若只想纯文本增删不重洗，传 `raw:true`** |
@@ -136,7 +140,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | verify | `anima_stage(stage:"verify", dataset:"X")` / `online:true` | 图桶里的 `*.txt` | wash_verify.csv | 覆盖报告（**只读**）。查形态 + 内容闸门 + **触发词位置与无空格校验** + **冲突族** + **水印区一致性**；支持 `wash_rules.json` 的 `ignore_issues` 项目级白名单 |
 | dict-check | `anima_stage(stage:"dict-check", dataset:"X")` / `tags:"a, b"` | caption 或显式标签 | 终端输出（不写盘） | 不存在时给**形近候选**或**同族高频标签**；被 danbooru 别名表能归一的会注明（`chinese_dress → qipao`、`onomatopoeia → sound effects`） |
 | synonyms | `anima_stage(stage:"synonyms", apply:true)` | —（走网络） | `tag_aliases` 那份 json（41k 条，落盘一次） | 拉 danbooru **活跃别名表**；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 重拉）。**新机器/首次做打标前跑一次** |
-| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 五件套 + **preflight.txt** | 支持显式 `subdirs:"name:repeats"`、`repeats:"diff1:4,diff2:3"` 与 `minBucketReso`/`maxBucketReso`/`bucketResoSteps` 三参。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶与 `families.json` 键集不符时告警并走 `1/√k` 公式 |
+| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 五件套 + **preflight.txt** | 支持显式 `subdirs:"name:repeats"`、`repeats:"diff1:4,diff2:3"` 与 `minBucketReso`/`maxBucketReso`/`bucketResoSteps` 三参；`shuffleTags:true` 开标签洗牌 + `caption_tag_dropout_rate=0.1` 并自动关闭 TE Cache，`nlMode:true` 写 `keep_tokens_separator="\|\|\|"`。style 默认 LR 从 **2e-5** 起步（外溢再降 1e-5）；`protect/` 桶固定 repeats=1。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶与 `families.json` 键集不符时告警并走 `1/√k` 公式 |
 
 顺序不是死板的：`text` 必须在 `rename` 前（rename 后文件名与 raw_posts.jsonl 的对应关系会断，text 报告就不好回溯）；`wash` 必须在 `rename` 后（caption 文件名跟新编号走）；`thumbs` 可以在 `screen` 前先跑一遍用于人工看；**`enrich` 要在 `text` 之前**（修补改像素 ⇒ md5 变了对不上原帖；local 图源没有 booru 标签时它是唯一的 A 源）。
 
@@ -164,7 +168,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 `fix-caption` 的 `add`/`remove`/`set` 三个参数至少要给一个；`set` 是整条替换，给了它 `add`/`remove` 会被忽略。
 
-`wash` 的常用旋钮（都在参数矩阵里，传错会报错）：`minTags`/`maxTags`（标签数上下限，写进 rules）、`prefer:"A"|"C"`（同族冲突留哪边）、`dropMarks`（整类丢水印/签名/logo 族）、`refreshBooru` / `refreshSource`（防复活逐级放宽）、`trigger`（不传就从 manifest 取）。
+`wash` 的常用旋钮（都在参数矩阵里，传错会报错）：`minTags`/`maxTags`（标签数上下限，写进 rules）、`prefer:"A"|"C"`（同族冲突留哪边）、`dropMarks`（整类丢水印/签名/logo 族）、`refreshBooru` / `refreshSource`（防复活逐级放宽）、`nlMode`（保留散文尾巴并用 `|||` 分隔）、`trigger`（不传就从 manifest 取）。`makecfg` 的 `shuffleTags` / `nlMode` 会自动关闭 TE Cache；若开了 `nlMode` 但 caption 里没有 `|||`，preflight 会给出缺分隔符张数并提示会退化成纯标签洗牌。
 
 ## §2.5 与已有 skill 的分工（不要重复造）
 
@@ -183,6 +187,8 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 ### wash 会按指南整类丢标签——这是设计，不是丢数据
 
 `wash` 的判据是「有没有固定视觉对应物」（指南 §2.3/§2.4），所以**画师标签（词典 category=1）、IP 系列名（3）、meta 常量（5）会被整类剔除**：画师由触发词承载，IP 系列名「永不添加」。看到 `wash_report.csv` 的 `drop_why` 列里出现 `artist-tag(由触发词承载)` / `copyright-ip(永不添加)` / `meta-constant` 都是**预期行为**，不要去把它们加回来。
+
+画风 LoRA（`kind=style`）还会按 `style_tags_drop` 额外剥离共性媒介/笔触词（`painterly`、`cel shading`、`anime coloring`、`flat color`、`soft shading`、`watercolor`、`vibrant` 等）——这是把画风归因留给触发词的关键；数据集可在 `_pipeline/wash_rules.json` 里覆盖这张表。
 
 另外两条会看图像状态与数据集统计：
 
@@ -223,6 +229,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 ## §4 必须停下来问用户的点
 
 - 触发词定什么（`@xxx`，默认建议画师名/风格名，小写、无空格）。
+- 触发词去 `@` 后 ≤3 字符时先别定：Qwen3 的词元长度平滑效应会让超短触发词在上下文中漂移；先查 Anima Style Explorer / AnimaDex 确认底模是否已有原生 `@画师` 强绑定，再决定自造中等长度触发词还是复用原生名。
 - 数据集要分成几个子文件夹（`before/latest/present` 这类），以及每个的语义——这决定 `makecfg` 的 repeats 与 caption 变化因素。
 - `dedup`/`screen` 的剔除清单（尤其"古老图片""草图"这两类主观项）。
 - 看图补标的结果里出现与 booru 标签冲突的条目。

@@ -102,6 +102,12 @@ hygArgv = argvOf({ stage: 'wash', dataset: 'd' })
 check(!hygArgv.includes('--keep-snapshots') && !hygArgv.includes('--keep-backups'),
   '不传这三个旋钮时不下发（交给配置 hygiene 的默认值）')
 
+let shuffleArgv = argvOf({ stage: 'makecfg', dataset: 'd', shuffleTags: true, nlMode: true })
+check(shuffleArgv.includes('--shuffle-tags') && shuffleArgv.includes('--nl-mode'),
+  `makecfg shuffleTags/nlMode 下发（${shuffleArgv.join(' ')}）`)
+shuffleArgv = argvOf({ stage: 'wash', dataset: 'd', nlMode: true })
+check(shuffleArgv.includes('--nl-mode'), 'wash nlMode 下发')
+
 // ---- 3. 工具声明 vs STAGE_PARAMS -------------------------------------------
 
 const defs = new Map()

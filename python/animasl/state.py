@@ -618,7 +618,7 @@ _LEADING_TRIGGER = re.compile(r"^@\S+")
 
 
 def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45,
-                   work_set=None) -> dict:
+                   work_set=None, protect_buckets=None) -> dict:
     """caption 健康度（A5）：形态问题 + 触发词位置 + 有图无 txt / 有 txt 无图。
 
     跨桶统计：成品图在哪个桶就算哪个桶，caption 与图同目录。
@@ -654,6 +654,7 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
     empty: list[str] = []
     duplicates: list[str] = []
     seen_text: dict[str, str] = {}
+    protected = {str(x).strip().lower() for x in (protect_buckets or ()) if str(x).strip()}
     for stem, path in txts.items():
         if stem not in imgs:
             continue
@@ -665,7 +666,9 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
         if not body:
             empty.append(path.name)
             continue
-        tags = [t.strip() for t in body.split(",") if t.strip()]
+        # Tags+NL 模式用 `|||` 分隔；标签数只数左边标签段。
+        body_tags = body.split("|||", 1)[0].strip()
+        tags = [t.strip() for t in body_tags.split(",") if t.strip()]
         total_token_counts.append(len(tags))
         # 触发词（`@xxx`）不算进标签数：指南 §3 与用户实测都按「不含触发词」计，
         # 早先算进去会恒定多报 1 个，45 上限附近全是假越界（g4ku 复盘 5.1 #2）。
@@ -677,7 +680,7 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
             over.append(path.name)
         if tags and tags[0].startswith("@") and any(ch.isspace() for ch in tags[0]):
             trigger_space.append(path.name)
-        if trigger:
+        if trigger and where.get(path.name, "").lower() not in protected:
             if not body.startswith(trigger) or body.count(trigger) != 1:
                 bad_trigger.append(path.name)
         prev = seen_text.get(body)
@@ -707,9 +710,10 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
 
 
 def health_lines(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45,
-                 work_set=None) -> list[str]:
+                 work_set=None, protect_buckets=None) -> list[str]:
     """caption 健康度 → 给人看的几行。"""
-    h = caption_health(ds, trigger=trigger, min_tags=min_tags, max_tags=max_tags, work_set=work_set)
+    h = caption_health(ds, trigger=trigger, min_tags=min_tags, max_tags=max_tags,
+                       work_set=work_set, protect_buckets=protect_buckets)
     tot_note = (f"；含触发词最高 {h['max_total_tokens']}"
                 if h.get("max_total_tokens", 0) > h.get("max_tags", 0) else "")
     out = [

@@ -380,9 +380,9 @@ if _alias_dest.exists():
 
 trainer = Path(os.environ.get("ANIMASL_TEST_TRAINER", "E:/LoRA_Train/Anima-Standalone-Trainer"))
 if (trainer / "anima_train_network.py").exists():
-    code, out = run("makecfg", "--dataset", "t", "--dim", "16", "--lr", "5e-05", "--apply", expect=1)
+    code, out = run("makecfg", "--dataset", "t", "--dim", "16", "--lr", "1e-06", "--apply", expect=1)
     check("建议区间" in out and "--allow-out-of-band" in out, "makecfg 对超区间 LR 报错（不再静默收紧）")
-    code, out = run("makecfg", "--dataset", "t", "--dim", "16", "--lr", "5e-05",
+    code, out = run("makecfg", "--dataset", "t", "--dim", "16", "--lr", "1e-06",
                     "--allow-out-of-band", "--apply")
     cfg_dir = home / "train_configs" / "t"
     pre = cfg_dir / "preflight.txt"

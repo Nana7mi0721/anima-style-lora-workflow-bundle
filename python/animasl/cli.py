@@ -184,6 +184,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="并集里同一冲突族出现多个取值时留哪一侧：A=图源标签 C=既有 caption")
     sp.add_argument("--min-tags", type=int, default=0, help="少于这么多标签记 too-few-tags")
     sp.add_argument("--max-tags", type=int, default=0, help="多于这么多标签记 too-many-tags")
+    sp.add_argument("--nl-mode", action="store_true",
+                    help="Tags + 自然语言混合模式：保留散文尾巴并用 `|||` 与标签分隔"
+                         "（训练时配 makecfg --nl-mode）")
     sp.add_argument("--work-set", default="",
                     help="只处理这些图桶（逗号分隔，如 clean 或 clean,latest）；默认自动发现")
     sp.add_argument("--keep-snapshots", type=int, default=-1,
@@ -260,6 +263,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--allow-out-of-band", action="store_true",
                     help="明知 LR 超出该 rank 的建议区间也照写（默认报错让你确认）")
+    sp.add_argument("--shuffle-tags", action="store_true",
+                    help="开启标签洗牌 + caption_tag_dropout_rate=0.1；自动关闭 TE Cache"
+                         "（训练器要求三者互斥，不能同时缓存）")
+    sp.add_argument("--nl-mode", action="store_true",
+                    help="Tags + NL 混合模式：keep_tokens_separator=\"|||\"，洗牌只动标签段；"
+                         "自动关闭 TE Cache")
     sp.add_argument("--keep-backups", type=int, default=-1,
                     help="训练配置的 .bak 保留代数（默认取 hygiene.makecfg_backups，出厂 1；0 = 不留）")
     sp.add_argument("--dedup-mode", default="fingerprint",
@@ -753,6 +762,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.trigger and any(ch.isspace() for ch in str(args.trigger).strip()):
             print(f"[init] ⚠️ 触发词 {args.trigger!r} 含有空格！训练器按逗号切分后会导致 token 分裂，"
                   f"强烈建议改为下划线形式（如 {str(args.trigger).strip().replace(' ', '_')}）")
+        core_trigger = str(args.trigger or "").strip().lstrip("@")
+        if 0 < len(core_trigger) <= 3:
+            print(f"[init] ⚠️ 触发词 @{core_trigger} 过短（≤3 字符）：Qwen3 的词元长度平滑效应"
+                  f"会让短触发词在不同上下文下漂移（调研文档建议中等长度），"
+                  f"且发版前应先在 Anima Style Explorer / AnimaDex 查底模是否已有原生 @画师绑定。")
         existing = ds.manifest_file.exists()
         if existing and not (args.force or args.reset):
             print(f"[init] manifest 已存在：{ds.manifest_file}")
@@ -917,6 +931,9 @@ def main(argv: list[str] | None = None) -> int:
             extra["max_tags"] = args.max_tags
         if args.drop_rating:
             extra["drop_rating_tags"] = True
+        if args.nl_mode:
+            extra["keep_natural_language"] = True
+            extra["nl_separator"] = "|||"
         wash.cmd_wash(ds, apply=args.apply, trigger=args.trigger, rules_over=extra or None,
                       include_images=not args.no_images, refresh_source=args.refresh_source,
                       work_set=_work_set(args), refresh_booru=args.refresh_booru,
@@ -981,7 +998,8 @@ def main(argv: list[str] | None = None) -> int:
                             keep_backups=None if args.keep_backups < 0 else args.keep_backups,
                             min_bucket_reso=args.min_bucket_reso,
                             max_bucket_reso=args.max_bucket_reso,
-                            bucket_reso_steps=args.bucket_reso_steps)
+                            bucket_reso_steps=args.bucket_reso_steps,
+                            shuffle_tags=args.shuffle_tags, nl_mode=args.nl_mode)
         _mark(ds, "config", _applied(args))
         return 0
 
