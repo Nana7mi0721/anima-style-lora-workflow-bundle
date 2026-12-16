@@ -8,4 +8,4 @@ on the machine.  The GPU stages (text detect / inpaint) additionally need
 torch + rfdetr and are guarded by `animasl doctor`.
 """
 
-__version__ = "0.1.5"
+__version__ = "0.2.0"
