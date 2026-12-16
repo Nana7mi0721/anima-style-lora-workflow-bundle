@@ -172,7 +172,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 `wash` 的常用旋钮（都在参数矩阵里，传错会报错）：`minTags`/`maxTags`（标签数上下限，写进 rules）、`prefer:"A"|"C"`（同族冲突留哪边）、`dropMarks`（整类丢水印/签名/logo 族）、`refreshBooru` / `refreshSource`（防复活逐级放宽）、`nlMode`（保留散文尾巴并用 `|||` 分隔）、`trigger`（不传就从 manifest 取）。`makecfg` 的 `shuffleTags` / `nlMode` 会自动关闭 TE Cache；若开了 `nlMode` 但 caption 里没有 `|||`，preflight 会给出缺分隔符张数并提示会退化成纯标签洗牌。
 
-`autotag` 的常用旋钮：`backend`（`pixai-v1` 默认 / `camie-v2` / `pixai-onnx`）、`generalThr`/`characterThr`/`ratingThr`、`dropCategories`（省略时按 `kind` 自动：style → `style,copyright,meta`；character → `character,copyright,meta`）、`onlyMissing`（默认 true，跳过已有非空 caption 或 booru 权威标签的图）、`overwrite`（全部重打）、`limit`/`workSet`。
+`autotag` 的常用旋钮：`backend`（`pixai-v1` 默认 / `camie-v2` / `pixai-onnx`）、`generalThr`/`characterThr`/`ratingThr`、`dropCategories`（省略时按 `kind` 自动：style → `style,copyright,meta`；character → `character,copyright,meta`；评级默认保留，显式写 `rating` 才剥离）、`onlyMissing`（默认 true，跳过已有非空 caption 或 booru 权威标签的图）、`overwrite`（全部重打）、`limit`/`workSet`。
 
 ## §2.5 与已有 skill 的分工（不要重复造）
 

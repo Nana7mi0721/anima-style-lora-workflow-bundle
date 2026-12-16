@@ -443,17 +443,18 @@ def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
         ]
         if p.get("masked_loss"):
             masks_root = Path(p.get("masks_loss_dir") or "")
-            has_mask = False
             try:
-                has_mask = any(
-                    (masks_root / f"{img.stem}.png").is_file()
-                    for img in Path(s["path"]).iterdir()
-                    if img.is_file() and img.suffix.lower() in curate.IMG_EXTS
-                )
+                images = [img for img in Path(s["path"]).iterdir()
+                          if img.is_file() and img.suffix.lower() in curate.IMG_EXTS]
             except OSError:
-                has_mask = False
-            if has_mask:
+                images = []
+            missing = [img for img in images
+                       if not (masks_root / f"{img.stem}.png").is_file()]
+            if images and not missing:
                 lines.append(f'conditioning_data_dir = "{masks_root.as_posix()}"')
+            elif missing:
+                print(f"[makecfg] ! masks_loss 缺少 {len(missing)}/{len(images)} 张"
+                      f"（{s['name']}），本次不写 conditioning_data_dir")
     return "\n".join(lines) + "\n"
 
 

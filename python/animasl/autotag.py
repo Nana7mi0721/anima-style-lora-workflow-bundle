@@ -313,17 +313,24 @@ def cmd_autotag(ds, backend: str = "pixai-v1", general_thr: float = 0.35,
                 failed += 1
             continue
         categories = result.get("categories") or {}
+        rating = _rating(categories, rating_thr)
+        row["rating"] = rating
         kept: list[str] = []
         seen_tags: set[str] = set()
+        if rating and "rating" not in drop:
+            rating_tag = _caption_tag(rating)
+            if rating_tag:
+                kept.append(rating_tag)
+                seen_tags.add(rating_tag)
         general_n = char_n = 0
         dropped_counts: list[str] = []
         for category, tags in categories.items():
             name = str(category)
-            if name == "rating":
-                continue
             if name in drop:
                 if tags:
                     dropped_counts.append(f"{name}:{len(tags)}")
+                continue
+            if name == "rating":
                 continue
             if name == "general":
                 general_n = len(tags)
@@ -336,12 +343,12 @@ def cmd_autotag(ds, backend: str = "pixai-v1", general_thr: float = 0.35,
                     kept.append(caption_tag)
         row["general_n"] = general_n
         row["char_n"] = char_n
-        row["rating"] = _rating(categories, rating_thr)
         row["dropped_cats"] = ";".join(dropped_counts)
         if not kept:
             row["status"] = "empty"
             continue
         row["status"] = "ok"
+        row["tag_n"] = len(kept)
         to_write.append((image, ", ".join(kept), row))
 
     if batch_error:
@@ -362,9 +369,9 @@ def cmd_autotag(ds, backend: str = "pixai-v1", general_thr: float = 0.35,
         for image, text, _row in to_write:
             _atomic_text(_caption_path(ds, image), text)
             st.record(image.name, caption=text, caption_source="autotag",
-                      tag_count=len(text.split(", ")),
+                      tag_count=int(_row.get("tag_n") or 0),
                       history={"what": "autotag", "backend": backend,
-                               "tags": len(text.split(", "))})
+                               "tags": int(_row.get("tag_n") or 0)})
             written += 1
         st.save()
         if mf.stage_status("wash") == "done":

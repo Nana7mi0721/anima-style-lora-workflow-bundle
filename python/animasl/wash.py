@@ -97,6 +97,9 @@ DEFAULT_RULES: dict = {
         "vibrant", "anime screencap", "anime screenshot", "traditional media",
         "digital painting", "lineart", "line art", "sketch style",
     ],
+    # `anime screencap` 会先经 aliases 归一为 `anime screenshot`。两条同时列出，
+    # 是为了让 kind=style 无论输入新旧写法都丢弃；非 style 数据集则保留归一后的
+    # `anime screenshot`（规则本身合理，不要误以为重复项是笔误）。
     "aliases": {
         "pantsu": "panties", "seifuku": "serafuku", "megane": "glasses", "naked": "nude",
         "topless": "breasts out", "ass grab": "grabbing another's ass",

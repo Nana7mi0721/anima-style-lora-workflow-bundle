@@ -9,8 +9,9 @@ Backends
   ``trust_remote_code=True``; CUDA runs in BF16 with an FP32 sigmoid.
 * ``camie-v2`` - ``Camais03/camie-tagger-v2`` (512 px ONNX).  ``artist`` is always
   filtered here so a style dataset can never learn the tagger's artist leakage.
-* ``pixai-onnx`` - reserved ONNX path for ``A1yCE/pixai-tagger-v1.0-onnx-fp16``
-  (only when onnxruntime-gpu is available).
+* ``pixai-onnx`` - ONNX path for ``A1yCE/pixai-tagger-v1.0-onnx-fp16``
+  (``tags.json``) or ``bdsqlsz/pixai-tagger-v1.0-ONNX`` (``config.json``);
+  only when onnxruntime-gpu is available.
 
 The script is intentionally self-contained (no imports from the surrounding
 package).  stdout is **pure JSONL** - one object per image; every progress line
@@ -168,6 +169,130 @@ def _resize_contain(im: Image.Image, size: int) -> tuple[Image.Image, tuple[int,
     return resized, (left, top, right, bottom)
 
 
+def _parse_tags_split(raw) -> list[tuple[str, int]]:
+    """Parse ``tags_split`` from either ``[[cat, count], ...]`` or dict form."""
+    splits: list[tuple[str, int]] = []
+    for entry in raw or []:
+        if isinstance(entry, dict):
+            name = entry.get("name") or entry.get("category")
+            count = entry.get("count")
+            if name is not None and count is not None:
+                splits.append((str(name), int(count)))
+            continue
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            splits.append((str(entry[0]), int(entry[1])))
+    return splits
+
+
+def _parse_pixai_config(config: dict) -> tuple[list[str], list[tuple[str, int]]]:
+    """Parse the official PixAI ``config.json`` (flat tags + tags_split)."""
+    tags = [str(tag) for tag in (config.get("tags") or [])]
+    splits = _parse_tags_split(config.get("tags_split") or [])
+    if not tags and isinstance(config.get("id2label"), dict):
+        pairs = sorted((int(key), str(value))
+                       for key, value in config["id2label"].items())
+        tags = [value for _key, value in pairs]
+    if tags and not splits:
+        splits = [("general", len(tags))]
+    return tags, splits
+
+
+def _parse_pixai_onnx_metadata(data: dict) -> tuple[list[str],
+                                                     list[tuple[str, int, int]],
+                                                     int]:
+    """Parse PixAI ONNX ``tags.json`` into (global tags, splits, image size).
+
+    Supports both known export shapes:
+
+    * ``A1yCE/pixai-tagger-v1.0-onnx-fp16``: ``{"categories": [
+      {"name", "offset", "count", "tags"}, ...]}``
+    * older dict form: ``{category: {"offset", "count", "tags"}}``
+    """
+    entries: list[tuple[int, str, int, list[str]]] = []
+    categories = data.get("categories")
+    if isinstance(categories, list):
+        for item in categories:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("category") or "general")
+            offset = int(item.get("offset") or 0)
+            tags = [str(tag) for tag in (item.get("tags") or [])]
+            count = int(item.get("count") if item.get("count") is not None
+                        else len(tags))
+            entries.append((offset, name, count, tags))
+    else:
+        for name, item in data.items():
+            if not isinstance(item, dict):
+                continue
+            if "offset" not in item and "tags" not in item:
+                continue
+            offset = int(item.get("offset") or 0)
+            tags = [str(tag) for tag in (item.get("tags") or [])]
+            count = int(item.get("count") if item.get("count") is not None
+                        else len(tags))
+            entries.append((offset, str(name), count, tags))
+    if not entries:
+        raise ValueError("tags.json has no category metadata")
+    entries.sort(key=lambda entry: entry[0])
+    total = int(data.get("num_classes") or 0)
+    total = max([total] + [offset + count for offset, _name, count, _tags
+                           in entries])
+    global_tags = [f"unknown_{index}" for index in range(total)]
+    for offset, _name, count, tags in entries:
+        for index in range(min(count, len(tags))):
+            global_tags[offset + index] = tags[index]
+    splits = [(name, count, offset) for offset, name, count, _tags in entries]
+    img_size = int(data.get("img_size") or 1008)
+    return global_tags, splits, img_size
+
+
+def _pixai_local_ready(model_dir: Path) -> bool:
+    """A local PixAI dir is usable only when config + weights both exist."""
+    if not model_dir.is_dir() or not (model_dir / "config.json").is_file():
+        return False
+    if (model_dir / "model.safetensors").is_file():
+        return True
+    if (model_dir / "pytorch_model.bin").is_file():
+        return True
+    return any(path.is_file() and path.suffix.lower() == ".safetensors"
+               for path in model_dir.glob("*.safetensors"))
+
+
+def _pixai_tags_from_config(model_config, model_dir: Path) -> tuple[list[str],
+                                                                    list[tuple[str, int]]]:
+    """Read tags/tags_split from the model config, falling back to config.json."""
+    tags = [str(tag) for tag in (getattr(model_config, "tags", None) or [])]
+    splits = _parse_tags_split(getattr(model_config, "tags_split", None) or [])
+    if not tags or not splits:
+        config_path = model_dir / "config.json"
+        if config_path.is_file():
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            fallback_tags, fallback_splits = _parse_pixai_config(config)
+            if not tags:
+                tags = fallback_tags
+            if not splits:
+                splits = fallback_splits
+    if not tags:
+        raise ValueError(f"cannot read PixAI tags from {model_dir}")
+    if not splits:
+        splits = [("general", len(tags))]
+    return tags, splits
+
+
+def _unwrap_logits(output):
+    """Accept a tensor, ModelOutput, tuple/list, or dict and return logits."""
+    if hasattr(output, "logits") and output.logits is not None:
+        return output.logits
+    if isinstance(output, dict):
+        for key in ("logits", "output", "predictions"):
+            if key in output:
+                return output[key]
+        return next(iter(output.values()))
+    if isinstance(output, (tuple, list)):
+        return output[0]
+    return output
+
+
 class PixaiBackend:
     """transformers backend for pixai-labs/pixai-tagger-v1.0."""
 
@@ -178,7 +303,7 @@ class PixaiBackend:
         self.torch = torch
         self.device = device
         self.dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
-        local_only = model_dir.is_dir()
+        local_only = _pixai_local_ready(model_dir)
         kwargs = {"trust_remote_code": True, "local_files_only": local_only}
         _log(f"[model] loading PixAI v1 from {model_dir} (device={device}, "
              f"dtype={'bf16' if device.startswith('cuda') else 'fp32'})")
@@ -196,9 +321,8 @@ class PixaiBackend:
         except TypeError:
             self.processor = AutoImageProcessor.from_pretrained(
                 str(model_dir), trust_remote_code=True)
-        self.tags = list(self.model.config.tags)
-        self.tags_split = [(str(cat), int(count))
-                           for cat, count in self.model.config.tags_split]
+        self.tags, self.tags_split = _pixai_tags_from_config(self.model.config,
+                                                             model_dir)
         _log(f"[model] ready in {time.time() - t0:.1f}s "
              f"({len(self.tags)} tags, {len(self.tags_split)} categories)")
 
@@ -207,7 +331,7 @@ class PixaiBackend:
         inputs = self.processor(images=[image], return_tensors="pt")
         pixel = inputs["pixel_values"].to(device=self.device, dtype=self.dtype)
         with torch.inference_mode():
-            logits = self.model(pixel)
+            logits = _unwrap_logits(self.model(pixel))
         probs = logits.float().sigmoid()[0].detach().cpu()
         out: dict[str, dict[str, float]] = {}
         start = 0
@@ -317,7 +441,7 @@ class CamieBackend:
 
 
 class PixaiOnnxBackend:
-    """ONNX fallback for A1yCE/pixai-tagger-v1.0-onnx-fp16."""
+    """ONNX fallback for both PixAI ONNX export layouts."""
 
     def __init__(self, model_dir: Path, device: str) -> None:
         import numpy as np
@@ -327,15 +451,26 @@ class PixaiOnnxBackend:
         self.onnx_path = _find_file(model_dir, ["*.onnx"])
         if self.onnx_path is None:
             raise FileNotFoundError(f"no .onnx under {model_dir}")
+        tags_path = model_dir / "tags.json"
         config_path = model_dir / "config.json"
-        if not config_path.exists():
-            raise FileNotFoundError(f"no config.json under {model_dir}")
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        self.tags = list(config.get("tags") or [])
-        self.tags_split = [(str(cat), int(count))
-                           for cat, count in (config.get("tags_split") or
-                                              [("general", len(self.tags))])]
-        self.img_size = int(config.get("img_size") or 1008)
+        if tags_path.is_file():
+            data = json.loads(tags_path.read_text(encoding="utf-8"))
+            self.tags, self._splits, self.img_size = _parse_pixai_onnx_metadata(data)
+        elif config_path.is_file():
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            self.tags, splits = _parse_pixai_config(config)
+            if not self.tags:
+                raise ValueError(f"no tags in {config_path}")
+            offset = 0
+            self._splits = []
+            for category, count in splits:
+                self._splits.append((category, count, offset))
+                offset += count
+            self.img_size = int(config.get("img_size") or 1008)
+        else:
+            raise FileNotFoundError(f"no tags.json or config.json under {model_dir}")
+        self.tags_split = [(category, count)
+                           for category, count, _offset in self._splits]
         providers = _onnx_providers()
         _log(f"[model] loading PixAI ONNX {self.onnx_path.name} "
              f"(device={device}, providers={providers})")
@@ -359,16 +494,14 @@ class PixaiOnnxBackend:
         logits = self.session.run(None, {input_name: tensor})[0]
         probs = _sigmoid(np.asarray(logits, dtype="float32"))[0]
         out: dict[str, dict[str, float]] = {}
-        start = 0
-        for category, count in self.tags_split:
-            values = probs[start:start + count]
+        for category, count, offset in self._splits:
+            values = probs[offset:offset + count]
             thr = float(thresholds.get(category, thresholds.get("general", 0.35)))
-            hits = [(self.tags[start + i], float(v)) for i, v in enumerate(values)
+            hits = [(self.tags[offset + i], float(v)) for i, v in enumerate(values)
                     if float(v) > thr]
             out[category] = {tag: round(score, 5)
                              for tag, score in sorted(hits, key=lambda kv: kv[1],
                                                       reverse=True)[:200]}
-            start += count
         return out
 
 

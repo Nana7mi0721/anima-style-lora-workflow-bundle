@@ -67,7 +67,7 @@ home = Path(tempfile.mkdtemp(prefix="animasl-textbatch-"))
 cfg = configmod.Config.load(home=str(home))
 ds = cfg.dataset("batch")
 ds.ensure_dirs()
-for name in ("keep", "small", "patch", "drop"):
+for name in ("keep", "clean", "small", "patch", "drop"):
     png(ds.images_dir / f"{name}.png")
 before_patch = md5(ds.images_dir / "patch.png")
 
@@ -96,7 +96,8 @@ for item in items:
     out_dir = Path(item.get("out_dir") or a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     mask = out_dir / f"{stem}.mask.png"
-    Image.new("L", (64, 48), 255 if stem in ("patch", "small", "drop") else 0).save(mask)
+    if stem != "clean":
+        Image.new("L", (64, 48), 255 if stem in ("patch", "small", "drop") else 0).save(mask)
     if a.save_overlay:
         Image.new("RGB", (64, 48), (90, 30, 30)).save(out_dir / f"{stem}.overlay.png")
     is_verify = "verify" in out_dir.name
@@ -143,7 +144,7 @@ print(f"[text-batch-offline] {ret}")
 launches = calls.read_text(encoding="utf-8").split()
 check(launches.count("detect") == 2, f"检测子进程 2 次（全量检测 + 修补后复检，实际 {launches.count('detect')}）")
 check(launches.count("inpaint") == 1, f"修补子进程 1 次（只处理命中图，实际 {launches.count('inpaint')}）")
-check(len(launches) <= 3, f"4 张图总共 ≤3 次 ML 子进程（实际 {len(launches)}）")
+check(len(launches) <= 3, f"5 张图总共 ≤3 次 ML 子进程（实际 {len(launches)}）")
 check(ret["patched"] == 1 and ret["dropped"] == 1, f"修补 1 张、剔除 1 张（实际 {ret}）")
 
 report = list(csv.DictReader((ds.pipe_dir / "text_report.csv").open(encoding="utf-8")))
@@ -178,7 +179,7 @@ check(any((ds.pipe_dir / "masks").glob("contact_sheet_*.jpg")),
 calls.write_text("", encoding="utf-8")
 before_export = md5(ds.images_dir / "small.png")
 ret3, _out3 = run(textmod.cmd_text, ds, apply=True, export_loss_masks=True)
-check(ret3.get("loss_masks", 0) >= 3,
+check(ret3.get("loss_masks", 0) >= 5,
       f"export-loss-masks 导出掩膜（实际 {ret3.get('loss_masks')} 张）")
 check(md5(ds.images_dir / "small.png") == before_export,
       "export-loss-masks 不改原图像素")
@@ -186,9 +187,12 @@ check(calls.read_text(encoding="utf-8").split().count("inpaint") == 0,
       "export-loss-masks 不启动修补")
 from PIL import Image as _Image  # noqa: E402
 keep_loss = _Image.open(ds.root / "masks_loss" / "keep.png").convert("L")
+clean_loss = _Image.open(ds.root / "masks_loss" / "clean.png").convert("L")
 patch_loss = _Image.open(ds.root / "masks_loss" / "patch.png").convert("L")
 check(keep_loss.getpixel((0, 0)) == 255,
       "无文字图导出为全 255（正常 loss）")
+check(clean_loss.getpixel((0, 0)) == 255 and clean_loss.size == (64, 48),
+      "无 mask 的干净图也补齐全白掩膜")
 check(patch_loss.getpixel((0, 0)) == 0,
       "文字掩膜导出为 0（屏蔽文字区域 loss）")
 

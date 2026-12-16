@@ -14,8 +14,8 @@ from __future__ import annotations
 import csv
 import io
 import contextlib
+import importlib.util
 import json
-import os
 import shutil
 import sys
 import tempfile
@@ -28,13 +28,18 @@ except Exception:
 
 KEEP = "--keep" in sys.argv
 BUNDLE = Path(__file__).resolve().parents[1]
-HOME_ROOT = Path(os.environ.get("ANIMASL_TEST_HOME", "E:/LoRA_Train"))
 sys.path.insert(0, str(BUNDLE / "python"))
 
 from animasl import autotag  # noqa: E402
 from animasl import config as cfgmod  # noqa: E402
 from animasl import manifest  # noqa: E402
 from animasl import state as pstate  # noqa: E402
+
+_tagger_spec = importlib.util.spec_from_file_location(
+    "animasl_tagger_test", BUNDLE / "python" / "animasl" / "ml" / "tagger.py")
+_tagger = importlib.util.module_from_spec(_tagger_spec)
+assert _tagger_spec.loader is not None
+_tagger_spec.loader.exec_module(_tagger)
 
 errors: list[str] = []
 passed = 0
@@ -57,8 +62,62 @@ def run_quiet(fn, *args, **kwargs):
     return result, buf.getvalue()
 
 
+def test_tagger_metadata() -> None:
+    """Cover both PixAI ONNX export layouts and the transformers fallbacks."""
+    data = {
+        "num_classes": 4,
+        "categories": [
+            {"name": "general", "offset": 0, "count": 2,
+             "tags": ["1girl", "long_hair"]},
+            {"name": "rating", "offset": 2, "count": 2,
+             "tags": ["rating:g", "rating:s"]},
+        ],
+    }
+    tags, splits, img_size = _tagger._parse_pixai_onnx_metadata(data)
+    check(tags == ["1girl", "long_hair", "rating:g", "rating:s"]
+          and splits == [("general", 2, 0), ("rating", 2, 2)]
+          and img_size == 1008,
+          f"PixAI ONNX tags.json（categories 数组）解析（{tags}, {splits}, {img_size}）")
+
+    tags_dict, splits_dict, _ = _tagger._parse_pixai_onnx_metadata({
+        "general": {"offset": 0, "count": 1, "tags": ["solo"]},
+        "rating": {"offset": 1, "count": 1, "tags": ["rating:e"]},
+    })
+    check(tags_dict == ["solo", "rating:e"] and splits_dict == [("general", 1, 0),
+                                                                 ("rating", 1, 1)],
+          f"PixAI ONNX tags.json（dict 形式）解析（{tags_dict}, {splits_dict}）")
+
+    cfg_tags, cfg_splits = _tagger._parse_pixai_config({
+        "tags": ["solo", "explicit"],
+        "tags_split": [["general", 1], ["rating", 1]],
+        "img_size": 1008,
+    })
+    check(cfg_tags == ["solo", "explicit"] and cfg_splits == [("general", 1),
+                                                               ("rating", 1)],
+          f"PixAI config.json 解析（{cfg_tags}, {cfg_splits}）")
+
+    tmp = Path(tempfile.mkdtemp(prefix="_tagger_meta_"))
+    try:
+        check(not _tagger._pixai_local_ready(tmp), "PixAI 空目录不误判为可本地加载")
+        (tmp / "config.json").write_text("{}", encoding="utf-8")
+        check(not _tagger._pixai_local_ready(tmp), "PixAI 只有 config 也不误判为完整")
+        (tmp / "model.safetensors").write_bytes(b"")
+        check(_tagger._pixai_local_ready(tmp), "PixAI config + 权重才认本地完整")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    class _Logits:
+        logits = "model-output-logits"
+
+    check(_tagger._unwrap_logits(_Logits()) == "model-output-logits"
+          and _tagger._unwrap_logits({"logits": "dict-logits"}) == "dict-logits"
+          and _tagger._unwrap_logits(("tuple-logits",)) == "tuple-logits",
+          "PixAI 模型输出兼容 ModelOutput / dict / tuple")
+
+
 def main() -> int:
-    home = Path(tempfile.mkdtemp(prefix="_autotag_", dir=str(HOME_ROOT / "datasets")))
+    test_tagger_metadata()
+    home = Path(tempfile.mkdtemp(prefix="_autotag_"))
     try:
         cfg = cfgmod.Config.load(home=str(home))
         ds = cfg.dataset("demo")
@@ -113,12 +172,14 @@ def main() -> int:
               f"批次统计：ok=1 skipped=2 oom=1（实际 {res}）")
 
         caption = (ds.images_dir / "0001.txt").read_text(encoding="utf-8")
-        check("1girl" in caption and "long hair" in caption and "some character" in caption,
-              f"保留 general/character 标签（实际 {caption!r}）")
+        check("1girl" in caption and "long hair" in caption and "some character" in caption
+              and "explicit" in caption,
+              f"保留 general/character/rating 标签（实际 {caption!r}）")
         check("anime coloring" not in caption and "some series" not in caption
               and "highres" not in caption,
               f"style 数据集不泄漏 style/copyright/meta 标签（实际 {caption!r}）")
-        check("rating" not in caption, "rating 不进 caption")
+        check("rating:" not in caption and "rating " not in caption,
+              f"rating 以裸值写入 caption（实际 {caption!r}）")
 
         with open(ds.pipe_dir / "autotag_report.csv", encoding="utf-8", newline="") as fh:
             report = {row["file"]: row for row in csv.DictReader(fh)}
@@ -128,6 +189,14 @@ def main() -> int:
         check(report["0001.png"]["dropped_cats"].startswith("style:1"),
               f"报告记录被丢弃类别（{report['0001.png']['dropped_cats']}）")
         check(report["0004.png"]["status"] == "oom", "单图 OOM 被记录且不中断批次")
+
+        # rating 只有在显式 drop 时才剥离；默认必须保留
+        _res_drop, _ = run_quiet(
+            autotag.cmd_autotag, ds, drop_categories="style,copyright,meta,rating",
+            overwrite=True, apply=True)
+        caption_drop = (ds.images_dir / "0001.txt").read_text(encoding="utf-8")
+        check("explicit" not in caption_drop,
+              f"显式 drop rating 时不写评级（实际 {caption_drop!r}）")
 
         st = pstate.State.load(ds)
         check(st.get("0001.png").get("caption_source") == "autotag",

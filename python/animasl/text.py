@@ -454,10 +454,15 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
             loss_masks_dir.mkdir(parents=True, exist_ok=True)
             for _rid, (f, _info, _m) in files_by_id.items():
                 mask_path = masks_dir / f"{f.stem}.mask.png"
-                if not mask_path.exists():
-                    continue
-                with Image.open(mask_path) as mask:
-                    arr = 255 - np.asarray(mask.convert("L"), dtype=np.uint8)
+                if mask_path.exists():
+                    with Image.open(mask_path) as mask:
+                        arr = 255 - np.asarray(mask.convert("L"), dtype=np.uint8)
+                else:
+                    # 没有检测到文字的图也必须有一张同尺寸全白掩膜；
+                    # 否则 makecfg 的 conditioning_data_dir 会让训练器缺图。
+                    with Image.open(f) as image:
+                        width, height = image.size
+                    arr = np.full((height, width), 255, dtype=np.uint8)
                 dest = loss_masks_dir / f"{f.stem}.png"
                 tmp = dest.with_name(f".{dest.stem}.tmp.png")
                 Image.fromarray(arr, mode="L").save(tmp, format="PNG", optimize=True)

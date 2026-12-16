@@ -130,6 +130,17 @@ def main() -> int:
     check("conditioning_data_dir" in dataset_mask
           and masks.as_posix() in dataset_mask,
           "masked_loss 在对应 subset 写 conditioning_data_dir")
+    bucket_partial = tmp / "images_partial"
+    bucket_partial.mkdir()
+    (bucket_partial / "0001.png").write_bytes(b"png")
+    (bucket_partial / "0002.png").write_bytes(b"png")
+    p5 = makecfg.plan(None, [{"name": "images_partial", "count": 2,
+                              "path": bucket_partial}],
+                      kind="style", masked_loss=True)
+    p5["masks_loss_dir"] = masks.as_posix()
+    dataset_partial = makecfg._toml_dataset(p5, Path("E:/x"), "demo")
+    check("conditioning_data_dir" not in dataset_partial,
+          "部分图片缺 masks_loss 时不写 conditioning_data_dir")
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
 

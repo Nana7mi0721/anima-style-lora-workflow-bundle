@@ -38,7 +38,6 @@ except Exception:
 KEEP = "--keep" in sys.argv
 BUNDLE = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable
-HOME_ROOT = BUNDLE.parents[1] / "datasets" if False else Path(os.environ.get("ANIMASL_TEST_HOME", "E:/LoRA_Train"))
 
 errors: list[str] = []
 passed = 0
@@ -76,7 +75,7 @@ def make_png(path: Path, size: tuple[int, int] = (64, 48), color: tuple[int, int
     Image.new("RGB", size, color).save(path)
 
 
-base = Path(tempfile.mkdtemp(prefix="_pipeoff_", dir=str(HOME_ROOT / "datasets")))
+base = Path(tempfile.mkdtemp(prefix="_pipeoff_"))
 home = base / "home"
 ds_dir = home / "datasets" / "t"
 src = base / "src"
@@ -801,7 +800,7 @@ if KEEP:
     print(f"[pipeline-offline] --keep：现场留在 {base}")
 else:
     resolved = base.resolve()
-    if resolved.is_dir() and resolved.name.startswith("_pipeoff_") and str(resolved).startswith(str(HOME_ROOT.resolve())):
+    if resolved.is_dir() and resolved.name.startswith("_pipeoff_"):
         shutil.rmtree(resolved, ignore_errors=True)
 
 print(f"\n[pipeline-offline] {passed} 项通过"
