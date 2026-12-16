@@ -43,8 +43,8 @@ try:
     dsh_home = home / "dsh-home"
     (custom / "anima-style-lora-caption").mkdir(parents=True)
     (custom / "anima-style-lora-caption" / "SKILL.md").write_text("# caption\n", encoding="utf-8")
-    # 目录在、SKILL.md 不在 —— 不能被当成已安装
-    (custom / "anima-lora-auto-caption").mkdir(parents=True)
+    # 目录在、SKILL.md 不在 —— 不能被当成已安装（显式 roots 用例）
+    (custom / "anima-lora-config").mkdir(parents=True)
     (dsh_home / "skills" / "anima-lora-config").mkdir(parents=True)
     (dsh_home / "skills" / "anima-lora-config" / "SKILL.md").write_text("# config\n", encoding="utf-8")
 
@@ -58,20 +58,24 @@ try:
               "ANIMASL_SKILLS_DIR 里的 caption skill 被找到")
         check(status["anima-lora-config"] is not None,
               "$DSH_HOME/skills 里的 config skill 被找到")
-        check(status["anima-lora-auto-caption"] is None,
-              "只有目录、没有 SKILL.md 的 skill 仍报缺失")
         check(custom.resolve() in [p.resolve() for p in roots],
               "_skill_roots 含 ANIMASL_SKILLS_DIR")
         check((dsh_home / "skills").resolve() in [p.resolve() for p in roots],
               "_skill_roots 含 $DSH_HOME/skills")
-        check(len(cli.EXTERNAL_SKILLS) == 3 and set(status) == set(cli.EXTERNAL_SKILLS),
-              "固定检查 3 个外部 skill")
+        check(len(cli.EXTERNAL_SKILLS) == 2 and set(status) == set(cli.EXTERNAL_SKILLS),
+              "固定检查 2 个外部 skill")
+        check(status["anima-lora-config"] is not None,
+              "$DSH_HOME/skills 里的 config skill 被找到（优先于空目录）")
+
+        # 缺一个时，报告要明确点名（把 DSH_HOME 指到没有 config 的空目录）
+        empty_home = home / "empty-dsh"
+        os.environ["DSH_HOME"] = str(empty_home)
         report = "\n".join(cli._external_skill_report())
-        check("外部 Skill" in report and "缺失" in report
-              and "anima-lora-auto-caption" in report,
+        check("外部 Skill" in report and "缺失" in report and "anima-lora-config" in report,
               "doctor 输出段包含外部 Skill 检查与缺失项")
         check("ANIMASL_SKILLS_DIR" in report and "install:skills" in report,
               "doctor 输出段给出安装路径提示")
+        os.environ["DSH_HOME"] = str(dsh_home)
     finally:
         for key, value in old_env.items():
             if value is None:
@@ -81,7 +85,7 @@ try:
 
     explicit = dict(cli._external_skill_status(roots=[custom]))
     check(explicit["anima-style-lora-caption"] is not None and explicit["anima-lora-config"] is None,
-          "显式 roots 参数只在该目录里查（config 不在 custom 下）")
+          "显式 roots 参数只在该目录里查（空目录不算装好）")
 finally:
     shutil.rmtree(home, ignore_errors=True)
 

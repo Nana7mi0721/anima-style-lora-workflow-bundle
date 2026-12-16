@@ -36,7 +36,7 @@ anima_stage(stage:"fetch", dataset:"X", source:"yandere", tags:"<画师tag>", li
 - 原图优先 PNG（画师投稿常见 30~50MB/张）；250 张 ≈ 8GB ≈ 45 分钟，务必 detach 跑。
 - 代理：直连常可用；被 reset 时走 `127.0.0.1:7897`（旧的 7890 未必在监听）。工具的 proxy 候选表是 `[""（直连）, 7897, 7890, 10809, 1080]`，会自动探测。
 - **坑（多次踩过）**：yande.re 的**文件名里的标签不完整**（实测 250 张里 146 张文件名的 tag 少于 API 返回，43 张连画师 tag 都没有）。**洗标只能用 `raw_posts.jsonl`/`rename_map.csv` 里的 `tags_full`，绝对不要用文件名解析标签。**
-- **坑（决定后续工序）**：yande.re 的 `tags_full` **语义稀疏** —— 按画师抓下来的帖子，标签常常只有 `<画师>`＋偶尔一个角色名。洗标会按指南把这些**整类丢掉**（画师标签由触发词承载、IP 系列名永不添加）⇒ **caption 洗完可能只剩触发词**（实测 10 张里 3 张洗空，`too-few-tags(0)`）。所以 yande.re 抓完**必须**再接一道补内容工序：`anima-lora-auto-caption`（自动打标）或看图补全，然后重跑 `wash`（幂等）。yande.re 的价值在「按画师精确找图 + 原图质量」，不在标签；标签基准要靠 danbooru 或自动打标补。
+- **坑（决定后续工序）**：yande.re 的 `tags_full` **语义稀疏** —— 按画师抓下来的帖子，标签常常只有 `<画师>`＋偶尔一个角色名。洗标会按指南把这些**整类丢掉**（画师标签由触发词承载、IP 系列名永不添加）⇒ **caption 洗完可能只剩触发词**（实测 10 张里 3 张洗空，`too-few-tags(0)`）。所以 yande.re 抓完**必须**再接一道补内容工序：`autotag` 阶段（自动打标）或看图补全，然后重跑 `wash`（幂等）。yande.re 的价值在「按画师精确找图 + 原图质量」，不在标签；标签基准要靠 danbooru 或自动打标补。
 - 想知道某张图洗完还剩多少，看 `_pipeline/wash_report.csv` 的 `tags_out` / `drop_why` / `unknown` 三列；`wash` 收尾的两个 `!` 报警（无来源标签 / 洗完只剩触发词）就是这条链的体检报告。
 - **写 `raw_posts.jsonl` 时标签必须是 danbooru 下划线原形**（`hakurei_reimu`，不是 `hakurei reimu`）：下游 `rename` 会把它们空格拼进 CSV，`wash` 再 `.split()` 还原 —— 空格形多词标签会被切成两个词，而且**不报错**，只是 caption 里平白多出 `hakurei`、`reimu` 两条词典查不到的垃圾。（工具自己的 fetcher 已经是这个格式；手写补充元数据时注意。）
 

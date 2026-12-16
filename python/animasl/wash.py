@@ -1606,7 +1606,7 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
     if no_source:
         print(f"[wash] ! {no_source}/{len(rows)} 张既没有来源标签也没有既有 caption，成品只剩触发词。"
               f"\n        来源标签读的是 _pipeline/raw_posts.jsonl（fetch 写入）经 rename_map.csv 映射，"
-              f"先确认这两个文件非空；本地图请用 .txt sidecar 或 anima-lora-auto-caption 打标后再洗。")
+              f"先确认这两个文件非空；本地图请用 .txt sidecar 或 anima_stage autotag 打标后再洗。")
     if emptied:
         why_top = "、".join(f"{w}×{n}" for w, n in sorted(emptied_why.items(),
                                                           key=lambda kv: -kv[1])[:3])
@@ -1615,7 +1615,7 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
               f"但被规则整类丢掉了{why_clause}。"
               f"\n        这就是「画师标签由触发词承载 / IP 系列名永不添加」的必然后果——"
               f"单画师图源（yande.re 一类）的 booru 标签往往只有画师+角色几个，洗完就空了。"
-              f"\n        这批图必须补内容：跑 anima-lora-auto-caption 自动打标，或按 review-list 走看图补全，"
+              f"\n        这批图必须补内容：跑 autotag 阶段自动打标，或按 review-list 走看图补全，"
               f"再重跑 wash（wash 幂等，可反复跑）。")
     if apply and include_images:
         print("[wash] caption 健康度：")

@@ -1138,7 +1138,7 @@ def _ml_hint(ml_py: str, stderr: str) -> None:
         print("                    把设置项 ml_python 指向带 torch+rfdetr 的解释器，见 README「ML 依赖」。")
 
 
-EXTERNAL_SKILLS = ("anima-style-lora-caption", "anima-lora-auto-caption", "anima-lora-config")
+EXTERNAL_SKILLS = ("anima-style-lora-caption", "anima-lora-config")
 
 
 def _skill_roots(cfg=None) -> list[Path]:

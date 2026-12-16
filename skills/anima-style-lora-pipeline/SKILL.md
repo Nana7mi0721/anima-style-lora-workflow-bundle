@@ -21,11 +21,12 @@ description: Anima 风格 LoRA 数据集流水线的总纲：阶段顺序与推�
     rename_map.csv   新名↔旧名↔post_id↔tags_full 对照表（★ 只追加；预演写 rename_map.preview.csv）
     rename_map.<a>-<b>.csv  每批的快照（只留最近 5 份，自动清理）
     captions_prev/   写 caption 之前自动留的快照（默认只留最近 1 代，内容没变就不新建）+ wash_diff.csv（本次 vs 上次的逐张差异）
-    dedup_report.csv / screen_report.csv / text_report.csv / wash_report.csv / review_todo.csv / wash_verify.csv
+    dedup_report.csv / screen_report.csv / text_report.csv / wash_report.csv / review_todo.csv / wash_verify.csv / autotag_report.csv
                      （报告类全部**覆盖写**，一个阶段固定一份，不随跑批次数增长）
     thumbs/          ≤1536px 缩略图（视觉子代理唯一允许看的输入；**可再生，复核完可整删**）
     masks/           文字检测的掩膜（修补成功后默认清掉本次用过的；keepMasks:true 才留）；orig_text/ 是修补前的原图备份（**可删，删了就不能回退**）
     wash_rules.json  可选，数据集级洗标规则覆盖（minTags/maxTags/prefer/unknown_policy 都可写这里）
+  masks_loss/        text --export-loss-masks 导出的训练遮罩（255=正常 loss，0=屏蔽文字区域；makecfg --masked-loss 使用）
   _excluded/         被剔除的图（按 reason 分子目录），永不删
 ```
 
@@ -90,7 +91,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 ### 空间与冗余：跑批会不会堆垃圾
 
-**账本与报告几乎不长**：`per_image.json` 约 2.6KB/图（`history` 每张只留最近 30 次）、`rename_map.csv` 约 100B/图、各 `*_report.csv` 一次跑批原地覆盖。所以 142 张的数据集把 20 个阶段来回跑十几遍，`_pipeline/` 里的账本加起来仍是几百 KB。
+**账本与报告几乎不长**：`per_image.json` 约 2.6KB/图（`history` 每张只留最近 30 次）、`rename_map.csv` 约 100B/图、各 `*_report.csv` 一次跑批原地覆盖。所以 142 张的数据集把 21 个阶段来回跑十几遍，`_pipeline/` 里的账本加起来仍是几百 KB。
 
 **真正占空间的是三类有意的副本**（都用"能不能删"来权衡）：
 
@@ -117,7 +118,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 ## §2 阶段表与 I/O 契约
 
-**20 个阶段**。最后一列是「重跑会覆盖什么」——决定你能不能放心重跑；标 `只追加` 的多跑一次只是浪费，标 `覆盖` 的会抹掉人工修改。
+**21 个阶段**。最后一列是「重跑会覆盖什么」——决定你能不能放心重跑；标 `只追加` 的多跑一次只是浪费，标 `覆盖` 的会抹掉人工修改。
 
 | 阶段 | 工具调用 | 输入 | 产出 | 重跑会覆盖什么 |
 |---|---|---|---|---|
@@ -132,6 +133,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | text | `anima_stage(stage:"text", dataset:"X")` → `apply:true` | 图桶（`workSet` 限定；没有桶才用 `00_raw/`，`includeImages:true` 已退役） | 修补后的图 + text_report.csv + `masks/`（成功后清掉本次用过的） | **⚠️ 修补不可逆**：apply 就地改写图片（修补前备份在 `_pipeline/orig_text/`），并让 `wash` 及之后全部失效。要留掩膜重跑 `--inpaint-only` 就传 `keepMasks:true` |
 | text-rollback | `anima_stage(stage:"text-rollback", dataset:"X")` → `apply:true`（`names` 只恢复某几张） | 图桶 | 用 `_pipeline/orig_text/` 里的原图覆盖回去；恢复后 `wash` 及之后全部标 stale | **text 补坏了的唯一后路**。RF-DETR 会把纯白 censor bar（大面积平坦色块）与裸露皮肤/肢体（抬起的小腿＋黑高跟鞋）误判成文字，LaMa 一补就不可逆——真实使用里那两张是人工重下原始字节救回来的，其实备份一直躺着。所以跑 `text --apply` 前先 `detectOnly:true` + 看图确认 |
 | rename | `anima_stage(stage:"rename", dataset:"X", apply:true)`；`workSet:"clean"` 只重排某个桶 | `00_raw/` 或图桶 | 桶内 `0001.ext`（**编号跨桶连续**）+ rename_map.csv（多一列 `bucket`）+ per_image.json | `rename_map.csv` **只追加**（按 `old_name` 去重，本次为准）+ 本批快照；预演只写 `rename_map.preview.csv`，不碰权威表；同名 `.txt` 边车跟着搬 |
+| autotag | `anima_stage(stage:"autotag", dataset:"X", backend:"pixai-v1")` → `apply:true` | 图桶（`workSet` 限定） | `_pipeline/autotag_report.csv`；apply 后 `<桶>/<stem>.txt` + per_image.json（`caption_source="autotag"`） | **默认 dry-run 只出报告**；apply 覆盖已有 caption（`onlyMissing` 默认跳过已有非空 caption / booru 权威标签的图，`onlyMissing:false` 或 `overwrite:true` 才重打）；写前自动快照 caption。`kind=style` 默认丢 `style,copyright,meta`，`kind=character` 默认丢 `character,copyright,meta`；`backend` 可选 `pixai-v1`（默认）/`camie-v2`/`pixai-onnx` |
 | wash | `anima_stage(stage:"wash", dataset:"X", trigger:"@xxx")` → `apply:true` | 图桶里的 `*.txt` + raw_posts.jsonl（经 rename_map 的 `old_name` 回查） | 每个桶里的 `NNNN.txt` + wash_report.csv + review_todo.csv + wash_diff.csv + captions_prev/（留 1 代） | 覆盖 caption（**幂等**：同输入重跑结果一致）。默认不复活人工删掉的图源标签（`refreshBooru` / `refreshSource` 逐级放宽）；写盘前自动快照（内容没变就不新建，`keepSnapshots:0` 可完全不留）、写盘后出本次 vs 上次的差异。形态闸门除单行/小写/下划线/标签数外，还查 **`, ` 逗号空格 / non-ascii / weight-syntax / escaped-parenthesis / 512 token 预算**；`kind=style` 自动剥离 `style_tags_drop` 里的画风/媒介词；`--nl-mode` 用 `\|\|\|` 分隔 Tags+NL |
 | review-list | `anima_stage(stage:"review-list", dataset:"X")` | wash_report.csv | review_todo.csv | 覆盖清单 |
 | apply-review | `anima_stage(stage:"apply-review", dataset:"X", payload:"...json", apply:true)` | 视觉子代理的补标 JSON | 回填后的 caption | 覆盖这些图的 caption；触发词从 manifest 取（不会丢）；`item.remove` 里的标签进人工删除名单 |
@@ -170,6 +172,8 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 `wash` 的常用旋钮（都在参数矩阵里，传错会报错）：`minTags`/`maxTags`（标签数上下限，写进 rules）、`prefer:"A"|"C"`（同族冲突留哪边）、`dropMarks`（整类丢水印/签名/logo 族）、`refreshBooru` / `refreshSource`（防复活逐级放宽）、`nlMode`（保留散文尾巴并用 `|||` 分隔）、`trigger`（不传就从 manifest 取）。`makecfg` 的 `shuffleTags` / `nlMode` 会自动关闭 TE Cache；若开了 `nlMode` 但 caption 里没有 `|||`，preflight 会给出缺分隔符张数并提示会退化成纯标签洗牌。
 
+`autotag` 的常用旋钮：`backend`（`pixai-v1` 默认 / `camie-v2` / `pixai-onnx`）、`generalThr`/`characterThr`/`ratingThr`、`dropCategories`（省略时按 `kind` 自动：style → `style,copyright,meta`；character → `character,copyright,meta`）、`onlyMissing`（默认 true，跳过已有非空 caption 或 booru 权威标签的图）、`overwrite`（全部重打）、`limit`/`workSet`。
+
 ## §2.5 与已有 skill 的分工（不要重复造）
 
 打标与调参这两块的**知识**已经沉淀在用户自己的 skill 里，本 bundle 只提供**机械执行**：
@@ -178,7 +182,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 |---|---|
 | caption 形态规范化（单行/小写/`", "` 分隔/20~45 标签/七槽位排序/触发词置首/别名归一/否定式剔除） | 本 bundle 的 `wash` 阶段（规则引擎，可复现） |
 | 「这张图该打什么标签」的语义判断、三源优先级、什么该写什么不该写 | `anima-style-lora-caption` skill |
-| 批量自动打标（anima_lora 的 caption-autotag，走 GPU daemon） | `anima-lora-auto-caption` skill |
+| 批量自动打标（PixAI Tagger v1.0 主 / Camie v2 备，原生 `autotag` 阶段） | 本 bundle 的 `autotag` 阶段 |
 | 三件套文件的生成（字段、默认值、文件命名、rationale.md） | 本 bundle 的 `makecfg` 阶段 |
 | rank / LR / epochs / repeats / 分辨率怎么定、第二轮怎么调 | `anima-lora-config` skill |
 
@@ -204,7 +208,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 3. **`original` 在 `category_keep` 里**：它虽是 danbooru 的 copyright 类，但不是 IP 系列名，而是"原创非二创"的事实陈述。用户既有 caption 里大量出现，所以保留；要跟随 §2.3 的严格读法就从 `category_keep` 删掉它。
 4. **评级词保留**（`safe`/`sensitive`/`questionable`/`explicit`/`nsfw`/`general`）：指南 §4.3 说官方段 `[quality/meta/year/safety]`「一般不写」，但**用户已拍板保留**，所以它们不会被丢，还会被排到**触发词之后、主体之前**（官方段位置），也不进 `unknown`。别把 `sensitive`/`nsfw` 当"漏洗"或自行删掉。
 
-**洗完只剩触发词怎么办**：`wash` 结尾会点名报警（附丢弃理由计数）。这是"画师标签由触发词承载 + IP 永不添加"的必然后果——单画师图源（yande.re 一类）的 booru 标签本来就只有画师+角色几个。正确处置是**补内容**：`anima-lora-auto-caption` 自动打标或看图补全，再重跑 `wash`（幂等），**不是**把画师/IP 标签加回来。
+**洗完只剩触发词怎么办**：`wash` 结尾会点名报警（附丢弃理由计数）。这是"画师标签由触发词承载 + IP 永不添加"的必然后果——单画师图源（yande.re 一类）的 booru 标签本来就只有画师+角色几个。正确处置是**补内容**：`autotag` 阶段自动打标或看图补全，再重跑 `wash`（幂等），**不是**把画师/IP 标签加回来。
 
 ## §3 推进纪律
 
@@ -212,7 +216,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 2. **写盘前必须 dry-run**：不带 `apply` 跑一次，把清单读给用户（尤其 `dedup`/`screen` 的剔除清单、`fetch` 的下载清单、`text detectOnly:true` 的拼图预览）。用户点头后再 `apply:true`。
 2.1 **看图前必验 `thumbs` 新鲜度，视觉复核分级**：任何 `text --apply` 或修图之后、派视觉子代理看图前，必须先确认 `_pipeline/thumbs/` 时间戳新于原图（否则先重跑 `thumbs`）。快审默认一次给子代理 **4~6 张** 缩略图或 4×4 拼图（`text detectOnly:true` 会生成 `_pipeline/masks/contact_sheet_*.jpg`），逐图编号按统一槽位回答；只有 `A=none`、人数/关系冲突、高歧义图才单图精审。主代理仍然永不读图。
 2.2 **标签与画面一一对应，不擅自改阈值**：发现画面与标签不符（如存在真实气泡/拟声词）默认应核对后补标，而不是无脑删标；`text` 面积阈值（8%/30%）、`dedup` SSIM 等阈值未经用户拍板绝不自行修改。
-3. **长阶段用 detach**：`fetch`（250 张原图 30~50MB/张）和 `text` 会跑很久，用 `anima_stage(..., detach:true)` 拿 runId，再 `anima_job(runId:"...")` 轮询；不要用 shell 后台跑（会被沙箱杀掉或丢日志）。
+3. **长阶段用 detach**：`fetch`（250 张原图 30~50MB/张）、`text` 和 `autotag`（首次加载大模型 + 逐张推理）会跑很久，用 `anima_stage(..., detach:true)` 拿 runId，再 `anima_job(runId:"...")` 轮询；不要用 shell 后台跑（会被沙箱杀掉或丢日志）。
 4. **阶段之间不要跨**：不要一边 fetch 一边 rename；`rename_map.csv` 是后续所有阶段的对照基准。
 5. 任何异常先 `anima_doctor`，再决定是否重跑。
 6. **要改 caption 就用 `fix-caption`（注意默认重洗 vs `raw:true`）**：默认模式会重跑 wash 规则链（若规则链额外改动了其他标签会醒目告警）；**若只想纯文本增删标签、不动人工已核对的其他标签，务必加 `raw:true`**。不要手工改完 txt 再无脑重跑 `wash`。
@@ -239,7 +243,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 ## §5 训练阶段不在本流水线内
 
 本流水线到「生成训练配置三件套」为止。开跑训练、看 loss、采样验证是下一步的事：
-`cd /d E:\LoRA_Train\train_configs\<name>` 然后跑 `train_<name>.bat`，或走 anima_lora daemon。要动参数回 `anima-lora-config` skill。
+`cd /d E:\LoRA_Train\train_configs\<name>` 然后跑 `train_<name>.bat`。要动参数回 `anima-lora-config` skill。
 
 ## §6 常见故障
 
@@ -247,7 +251,6 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 |---|---|
 | `anima_status` 列出 0 个数据集 / 找不到 E 盘凭据 | 未设 `ANIMASL_HOME` 导致 `home` 回落到 `~/LoRA_Train`。先跑 `anima_doctor`（会红旗告警），在 `cordis.patch.yml` 修改 `dsh-anima-style-lora.config.home` 或设环境变量 `ANIMASL_HOME` |
 | `text` 阶段卡死 20 分钟、GPU 0%、零产出 | Windows Python 3.13 的 `platform.machine()` 走 WMI/CIM 查询卡死，导致 `import torch` 挂起（不是显卡/驱动问题）。`textdet.py`/`inpaint.py` 已内置绕过且 `anima_doctor` 会 5 秒超时探测；全局修复可在该 venv 的 `sitecustomize.py` 覆写 `platform.machine` |
-| daemon 崩 `ModuleNotFoundError: No module named 'psutil'` | `uv run --no-sync` 在 `anima_lora/` 根建了空 `.venv` 被优先命中。删掉空 `.venv`（或写 `.pth` 指向真实 site-packages）；插件与 `doctor` 现已检测并跳过空 `.venv` |
 | Git Bash 下 `taskkill /F /T /PID` 报错 | MSYS 把 `/F` 改写成路径。加前缀 `MSYS_NO_PATHCONV=1` 或改用 PowerShell `Stop-Process -Force` |
 | `anima_doctor` 的「ML 依赖」失败 | 文字检测/修补阶段要 torch+rfdetr，**bundle 里不带 venv**。放一个 `import torch, rfdetr` 都过的解释器到 `<home>/.animasl/venv`（doctor 会打印具体命令），或把设置项 `ml_python` 指过去。装在 bundle 目录里重装即丢 |
 | fetch 报代理错误 / ConnectionReset | 该源需要代理，在**设置页「网络」分组**改 `proxy_candidates`（或 bundle 的 `animasl.config.json`）；`prefer_proxy_hosts` 里的主机会优先走代理 |

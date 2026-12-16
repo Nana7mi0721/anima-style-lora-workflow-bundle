@@ -13,7 +13,7 @@ DSH 插件 + skill + agent 预设：**Anima 风格 LoRA 全流程**（下载 →
 | agent 预设 `anima-style-lora`（显示名「Anima风格LoRA全流程」） | 带专属 persona 的 agent 组合；`skill-filesystem` 通过 `customSkillDirs` 挂载本包的 `skills/` |
 | 3 个 skill | `anima-style-lora-pipeline`（总纲）/ `-source`（选源下载）/ `-curate`（筛选 + 文字修补 + 视觉复核） |
 | 设置页（浏览器半侧 + 宿主路由 `/anima-lora/api`） | 在 DSH 设置里直接改全部配置项（含凭据），写进 `<home>/.animasl/animasl.config.json`，下次调用即生效 |
-| Python 工具箱 `python/animasl/` | 20 个阶段的确定性实现，可脱离 DSH 直接用 CLI 跑：`python -m animasl.cli --home E:/LoRA_Train <stage>` |
+| Python 工具箱 `python/animasl/` | 21 个阶段的确定性实现，可脱离 DSH 直接用 CLI 跑：`python -m animasl.cli --home E:/LoRA_Train <stage>` |
 
 ### 长任务进度与取消
 
@@ -448,8 +448,8 @@ train_configs/<name>/  <name>_lora_stage1.toml + dataset_<name>.toml + train_<na
 - 下载：danbooru 用设置页的「凭据」分组填用户名 + API key（或 `DANBOORU_LOGIN`/`DANBOORU_API_KEY`）；pawchive/exhentai 需要 cookie，且 **pawchive CDN 可能需要代理；若 SSL 全挂就直接用 `archiveMode:zip`**（帖子附件 ZIP 是唯一通道）
 
 跑 `anima_doctor` 可以一次性体检上述每一项（含下面这张表的"凭据配没配"）。
-它还会检查 persona 路由的三个外部 skill（`anima-style-lora-caption`、`anima-lora-auto-caption`、
-`anima-lora-config`）是否在 DSH 的 skill 根目录（`ANIMASL_SKILLS_DIR`、`$DSH_HOME/skills`、
+它还会检查 persona 路由的两个外部 skill（`anima-style-lora-caption`、`anima-lora-config`）
+是否在 DSH 的 skill 根目录（`ANIMASL_SKILLS_DIR`、`$DSH_HOME/skills`、
 `~/.agents/skills`）里；缺失时会直接给安装路径提示。
 
 ### danbooru 的 Cloudflare：为什么需要 curl 兜底
