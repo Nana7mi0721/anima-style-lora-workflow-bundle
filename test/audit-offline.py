@@ -76,6 +76,30 @@ def save(path: Path, tensors: dict) -> None:
     save_file(tensors, str(path))
 
 
+def save_bf16(path: Path, tensors: dict) -> None:
+    """手写 BF16 safetensors（不依赖 torch），验证纯 numpy 解码兜底。"""
+    import struct
+
+    header: dict[str, dict] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, arr in tensors.items():
+        a = np.ascontiguousarray(arr, dtype=np.float32)
+        bits = (a.view(np.uint32) >> 16).astype(np.uint16)
+        raw = bits.tobytes()
+        header[name] = {
+            "dtype": "BF16",
+            "shape": list(a.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        offset += len(raw)
+        chunks.append(raw)
+    blob = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    blob += b" " * ((8 - len(blob) % 8) % 8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(struct.pack("<Q", len(blob)) + blob + b"".join(chunks))
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="audit-offline-"))
     try:
@@ -114,22 +138,16 @@ def main() -> int:
               f"满秩微型层 R_eff≈4（{normal_scan['median_r_eff']:.3f}）")
 
         print("\n[BF16 权重兼容]")
-        try:
-            import torch
-            from safetensors.torch import save_file as save_torch
-
-            bf16_path = weights / "normal_bf16.safetensors"
-            save_torch(
-                {k: torch.tensor(v, dtype=torch.bfloat16) for k, v in normal.items()},
-                str(bf16_path),
-            )
-            bf16_scan = audit._scan_checkpoint(bf16_path)
-            check(bf16_scan["blocks"] == 28 and bf16_scan["linears"] == 280,
-                  f"BF16 权重可读且覆盖完整（{bf16_scan['blocks']}/{bf16_scan['linears']}）")
-            check(not bf16_scan["fails"],
-                  f"BF16 权重无 L1 FAIL（{bf16_scan['fails']}）")
-        except ImportError:
-            print("  skip  torch 不可用，跳过 BF16 用例")
+        bf16_path = weights / "normal_bf16.safetensors"
+        save_bf16(bf16_path, normal)
+        bf16_loaded = audit._load_weights(bf16_path)
+        check(bf16_loaded["lora_unet_blocks_0_self_attn_q_proj.lora_down.weight"].dtype == np.float32,
+              "BF16 权重用纯 numpy 解码为 float32")
+        bf16_scan = audit._scan_checkpoint(bf16_path)
+        check(bf16_scan["blocks"] == 28 and bf16_scan["linears"] == 280,
+              f"BF16 权重可读且覆盖完整（{bf16_scan['blocks']}/{bf16_scan['linears']}）")
+        check(not bf16_scan["fails"],
+              f"BF16 权重无 L1 FAIL（{bf16_scan['fails']}）")
 
         nan_scan = audit._scan_checkpoint(weights / "nan.safetensors")
         check(nan_scan["verdict"] == "FAIL" and any("NAN_INF" in x for x in nan_scan["fails"]),
@@ -183,18 +201,64 @@ def main() -> int:
               "负向提示词全部统一")
         raw = matrix_path.read_text(encoding="utf-8")
         check("score_9" not in raw, "验图矩阵没有混入未训练的 score_9")
-        no_trigger = {"A2", "A3", "B2", "B4", "D2", "D4"}
+        by_id = {item["id"]: item for item in matrix["items"]}
+        check(all(any(l["name"] == "demo_style_lora" for l in item["loras"])
+                  for item in matrix["items"]),
+              "全部 14 项都挂载画风 LoRA")
+        check(all(by_id[i]["sampler"] == "er_sde"
+                  for i in ("A1", "A2", "A3", "A4", "B1", "B2", "B3", "B4", "C1", "C2")),
+              "A/B/C 区统一 er_sde 采样器")
+        check(all(by_id[i]["sampler"] == "euler" for i in ("D1", "D2", "D3", "D4")),
+              "D 区对照 euler 采样器")
+        check(by_id["A2"]["prompt"].startswith("@demo_style. ")
+              and "painterly" not in by_id["A2"]["prompt"],
+              "A2 带触发词前缀且不含画风词")
+        check("@artist" in by_id["A3"]["prompt"] and "@demo_style" not in by_id["A3"]["prompt"],
+              "A3 为无触发词原生 @artist 探针")
+        check(all(any(l["name"] == "turbo_lora_v0.2" for l in by_id[i]["loras"])
+                  and any(l["name"] == "demo_style_lora" for l in by_id[i]["loras"])
+                  for i in ("D3", "D4")),
+              "D3/D4 同时挂画风 LoRA 与 Turbo LoRA")
+        no_trigger = {"A3"}
         missing_trigger = [item["id"] for item in matrix["items"]
                            if item["id"] not in no_trigger and "@demo_style" not in item["prompt"]]
         check(matrix["trigger"] == "@demo_style"
               and all("@demo_style" in item["prompt"]
-                      for item in matrix["items"] if item["id"] not in no_trigger),
-              f"触发词自动填入（A2 纯 NL / A3 无触发词除外；缺：{missing_trigger}）")
+                      for item in matrix["items"] if item["id"] not in no_trigger)
+              and "@demo_style" not in by_id["A3"]["prompt"],
+              f"触发词自动填入（仅 A3 无触发词；缺：{missing_trigger}）")
         check(any("turbo_lora_v0.2" in l["name"] for item in matrix["items"] for l in item["loras"]),
               "D 区块含 Turbo LoRA v0.2 占位")
         check(any(l["weight"] == 0.75 for item in matrix["items"] for l in item["loras"])
               and any(l["weight"] == 0.90 for item in matrix["items"] for l in item["loras"]),
               "C 区块含 0.75 / 0.90 两档画风权重")
+
+        print("\n[SATURATION_KNEE 连续两档]")
+        traj2 = tmp / "traj_knee"
+        save(traj2 / "demo-000001.safetensors", make_tensors())
+        save(traj2 / "demo-000002.safetensors", make_tensors(scale=-1.0))
+        save(traj2 / "demo-000003.safetensors", make_tensors(scale=-2.1))
+        knee_partial = audit.cmd_audit(ds, weights=str(traj2))
+        with open(knee_partial["report"], encoding="utf-8", newline="") as fh:
+            knee_rows = list(csv.DictReader(fh))
+        check(knee_rows[2]["saturation_knee"].lower() != "true",
+              "单档高余弦不误报 SATURATION_KNEE")
+        save(traj2 / "demo-000004.safetensors", make_tensors(scale=-2.2))
+        knee_full = audit.cmd_audit(ds, weights=str(traj2))
+        with open(knee_full["report"], encoding="utf-8", newline="") as fh:
+            knee_rows2 = list(csv.DictReader(fh))
+        check(knee_rows2[3]["saturation_knee"].lower() == "true",
+              "连续两档高余弦 + norm>2 才标 SATURATION_KNEE")
+
+        print("\n[FAIL 原因输出]")
+        fail_result = audit.cmd_audit(ds, weights=str(weights / "nan.safetensors"))
+        with open(fail_result["report"], encoding="utf-8", newline="") as fh:
+            fail_rows = list(csv.DictReader(fh))
+        check(fail_result["fail"] == 1 and "NAN_INF" in fail_rows[0].get("fails", ""),
+              f"audit_report.csv 保留 FAIL 原因（{fail_rows[0].get('fails', '')}）")
+        fail_summary = Path(fail_result["summary"]).read_text(encoding="utf-8")
+        check("NAN_INF" in fail_summary and "硬门禁 FAIL" in fail_summary,
+              "audit_summary.md 写出硬门禁 FAIL 详情")
 
         print(f"\n[audit-offline] {checks - len(errors)}/{checks} 项通过")
         if errors:

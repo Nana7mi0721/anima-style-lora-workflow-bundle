@@ -110,8 +110,23 @@ def main() -> int:
     p3 = makecfg.plan(None, [{"name": "protect", "count": 10, "path": Path(".")},
                              {"name": "images", "count": 10, "path": Path(".")}],
                       allow_out_of_band=True)
-    check(p3["repeats"].get("protect") == 1,
-          f"10 主图 + 10 保护图按 22% 配平为 r=1（实际 {p3['repeats']}）")
+    check(p3["repeats"].get("protect") == 2 and p3["repeats"].get("images") == 6,
+          f"10 主图 + 10 保护图按主桶 base=6 配平为 r=2（实际 {p3['repeats']}）")
+    p_mix = makecfg.plan(None, [{"name": "diff1", "count": 20, "path": Path(".")},
+                                {"name": "diff2", "count": 10, "path": Path(".")},
+                                {"name": "protect", "count": 10, "path": Path(".")}],
+                         kind="style")
+    check(p_mix["repeats"].get("diff1") == 3 and p_mix["repeats"].get("diff2") == 2,
+          f"diff1+diff2+protect：diff_ks 只按主桶计算（{p_mix['repeats']}）")
+    check(p_mix["protect_repeats"] == 2,
+          f"diff1+diff2+protect：保护桶按 22% 配平（r={p_mix['protect_repeats']}）")
+    p_main = makecfg.plan(None, [{"name": "main", "count": 40, "path": Path(".")},
+                                 {"name": "protect", "count": 10, "path": Path(".")}],
+                          kind="style")
+    check(p_main["repeats"].get("main") == 3,
+          f"main+protect：主桶 repeats 不再被 protect 抢 core（{p_main['repeats']}）")
+    check(p_main["protect_repeats"] == 3,
+          f"main+protect：保护桶按 22% 配平（r={p_main['protect_repeats']}）")
     check(wash.is_protect_bucket("protect", style_rules)
           and not wash.is_protect_bucket("images", style_rules),
           "保护桶识别正确")

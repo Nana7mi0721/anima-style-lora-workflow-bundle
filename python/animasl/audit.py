@@ -1,8 +1,8 @@
 """Zero-GPU post-training audit for Anima LoRA checkpoints.
 
 The audit is deliberately static: it only needs ``safetensors`` + ``numpy`` and
-never loads the 2B DiT.  BF16 checkpoints (``save_precision="bf16"``) fall back
-to ``safetensors.torch`` for the dtype conversion when torch is installed.
+never loads the 2B DiT.  BF16 checkpoints (``save_precision="bf16"``) use a
+pure-numpy decoder; torch is only an optional last resort for exotic dtypes.
 Four levels are checked:
 
   L1  hard hygiene      NaN/Inf, _orig_mod. keys, llm_adapter keys, coverage,
@@ -36,10 +36,40 @@ STEP_RX = re.compile(r"(\d+)")
 REPORT_FIELDS = [
     "checkpoint", "step", "verdict", "blocks", "linears", "global_norm",
     "early_late_ratio", "median_r_eff", "median_e1", "cos_prev",
-    "norm_ratio", "saturation_knee", "warnings",
+    "norm_ratio", "saturation_knee", "fails", "warnings",
 ]
 
 EVAL_NEGATIVE = "worst quality, low quality, blurry, jpeg artifacts, watermark"
+
+_NUMPY_DTYPES = {
+    "F64": np.float64, "F32": np.float32, "F16": np.float16,
+    "I64": np.int64, "U64": np.uint64, "I32": np.int32, "U32": np.uint32,
+    "I16": np.int16, "U16": np.uint16, "I8": np.int8, "U8": np.uint8,
+    "BOOL": bool, "C64": np.complex64,
+}
+
+
+def _load_safetensors_numpy(path: Path) -> dict:
+    """纯 numpy 读 safetensors，含 BF16 原生解码（不依赖 torch）。
+
+    ``safetensors.numpy`` 没有 BF16 dtype；这里用底层 ``deserialize`` 拿到
+    raw bytes，把 BF16 的 uint16 位模式左移 16 位后按 float32 解释。
+    """
+    from safetensors import deserialize
+    out: dict[str, np.ndarray] = {}
+    for key, spec in deserialize(Path(path).read_bytes()):
+        dtype = str(spec["dtype"])
+        shape = tuple(int(v) for v in spec["shape"])
+        raw = spec["data"]
+        if dtype == "BF16":
+            u16 = np.frombuffer(raw, dtype=np.uint16)
+            arr = (u16.astype(np.uint32) << 16).view(np.float32)
+        elif dtype in _NUMPY_DTYPES:
+            arr = np.frombuffer(raw, dtype=_NUMPY_DTYPES[dtype])
+        else:
+            raise TypeError(f"unsupported safetensors dtype: {dtype}")
+        out[str(key)] = arr.reshape(shape)
+    return out
 
 
 def _load_weights(path: Path) -> dict:
@@ -53,17 +83,22 @@ def _load_weights(path: Path) -> dict:
         return load_file(str(path))
     except Exception as numpy_exc:
         # safetensors.numpy 不支持 BF16（save_precision="bf16" 的 LoRA 检查点
-        # 会抛 "data type 'bfloat16' not understood"）；用 torch 兜底转 FP32。
+        # 会抛 "data type 'bfloat16' not understood"）；先用纯 numpy 解码兜底，
+        # 彻底避免 audit 在没有 torch 的通用 Python 环境里失败。
         try:
-            from safetensors.torch import load_file as load_file_torch
+            return _load_safetensors_numpy(path)
+        except Exception as native_exc:
+            # 最后再尝试 torch（兼容非 BF16 的特殊 dtype）；没有 torch 时保留原始错误。
+            try:
+                from safetensors.torch import load_file as load_file_torch
 
-            tensors = load_file_torch(str(path))
-            return {k: v.detach().float().cpu().numpy() for k, v in tensors.items()}
-        except Exception as torch_exc:
-            raise SystemExit(
-                f"[audit] 读不出权重 {path}: {numpy_exc}"
-                f"（torch BF16 兜底也失败：{torch_exc}）"
-            ) from numpy_exc
+                tensors = load_file_torch(str(path))
+                return {k: v.detach().float().cpu().numpy() for k, v in tensors.items()}
+            except Exception as torch_exc:
+                raise SystemExit(
+                    f"[audit] 读不出权重 {path}: {numpy_exc}"
+                    f"（numpy 原生兜底失败：{native_exc}；torch 兜底失败：{torch_exc}）"
+                ) from numpy_exc
 
 
 def _as_scalar(value) -> float | None:
@@ -364,52 +399,61 @@ def build_eval_matrix(dataset: str, trigger: str = "") -> dict:
     """Build the 14-item A/B/C/D matrix; never inject untrained score_9."""
     t = (trigger or "").strip()
     prefix = f"{t}, " if t else ""
+    nl_prefix = f"{t}. " if t else ""
     lora_name = f"{dataset}_style_lora"
     tag_prompt = f"{prefix}1girl, solo, upper body, looking at viewer, detailed background"
-    nl_prompt = ("A girl standing in a cold-toned wide-angle city street at dusk, "
-                 "soft rim light, painterly brush strokes, cinematic composition")
+    nl_prompt = (f"{nl_prefix}A girl standing in a cold-toned wide-angle city street at dusk, "
+                 "soft rim light, cinematic composition")
     two_prompt = f"{prefix}2girls, full body, wide shot, standing, outdoors, detailed background"
     style_lo = [{"name": lora_name, "weight": 1.0, "role": "style"}]
 
     items = [
         _eval_item("A1", "A", "纯 Tag 风格召回", tag_prompt, cfg=4.0,
-                   note="标准画风召回基线"),
+                   sampler="er_sde", loras=list(style_lo), note="标准画风召回基线"),
         _eval_item("A2", "A", "纯 NL 离轴广角冷色调压测", nl_prompt, cfg=4.0,
-                   note="不写 tag，检验自然语言泛化与色调漂移"),
+                   sampler="er_sde", loras=list(style_lo),
+                   note="纯自然语言，检验泛化与色调漂移"),
         _eval_item("A3", "A", "无触发词原生 @artist 保留探针",
-                   "1girl, solo, upper body, looking at viewer, detailed background",
-                   cfg=4.0, note="不填触发词，观察底模原生画师响应是否被压制"),
+                   "@artist, 1girl, solo, upper body, looking at viewer, detailed background",
+                   cfg=4.0, sampler="er_sde", loras=list(style_lo),
+                   note="不填训练触发词；@artist 为底模原生画师占位，观察是否被压制"),
         _eval_item("A4", "A", "双人远景稳定性探针", two_prompt, cfg=4.0,
-                   sampler="er_sde", note="检查人物裂变/多人稳定性"),
-        _eval_item("B1", "B", "P1 扫描 CFG 2.5（Tag）", tag_prompt, cfg=2.5),
-        _eval_item("B2", "B", "P1 扫描 CFG 2.5（NL）", nl_prompt, cfg=2.5),
-        _eval_item("B3", "B", "P2 扫描 CFG 5.0（Tag）", tag_prompt, cfg=5.0),
-        _eval_item("B4", "B", "P2 扫描 CFG 5.0（NL）", nl_prompt, cfg=5.0),
+                   sampler="er_sde", loras=list(style_lo), note="检查人物裂变/多人稳定性"),
+        _eval_item("B1", "B", "P1 扫描 CFG 2.5（Tag）", tag_prompt, cfg=2.5,
+                   sampler="er_sde", loras=list(style_lo)),
+        _eval_item("B2", "B", "P1 扫描 CFG 2.5（NL）", nl_prompt, cfg=2.5,
+                   sampler="er_sde", loras=list(style_lo)),
+        _eval_item("B3", "B", "P2 扫描 CFG 5.0（Tag）", tag_prompt, cfg=5.0,
+                   sampler="er_sde", loras=list(style_lo)),
+        _eval_item("B4", "B", "P2 扫描 CFG 5.0（NL）", nl_prompt, cfg=5.0,
+                   sampler="er_sde", loras=list(style_lo)),
         _eval_item("C1", "C", "画风 0.75 + 角色 LoRA 0.80 叠层",
-                   tag_prompt, cfg=4.0,
+                   tag_prompt, cfg=4.0, sampler="er_sde",
                    loras=[{"name": lora_name, "weight": 0.75, "role": "style"},
                           {"name": "<character_lora>", "weight": 0.80, "role": "character"}]),
         _eval_item("C2", "C", "画风 0.90 + 角色 LoRA 0.80 叠层",
-                   tag_prompt, cfg=4.0,
+                   tag_prompt, cfg=4.0, sampler="er_sde",
                    loras=[{"name": lora_name, "weight": 0.90, "role": "style"},
                           {"name": "<character_lora>", "weight": 0.80, "role": "character"}]),
-        _eval_item("D1", "D", "Base + euler 30 步（Tag）", tag_prompt, cfg=4.0,
-                   loras=[]),
-        _eval_item("D2", "D", "Base + euler 30 步（NL）", nl_prompt, cfg=4.0,
-                   loras=[]),
-        _eval_item("D3", "D", "Base + Turbo LoRA v0.2 12 步（Tag）", tag_prompt,
-                   cfg=1.0, steps=12, loras=[{"name": "turbo_lora_v0.2", "weight": 1.0,
-                                              "role": "turbo"}]),
-        _eval_item("D4", "D", "Base + Turbo LoRA v0.2 12 步（NL）", nl_prompt,
-                   cfg=1.0, steps=12, loras=[{"name": "turbo_lora_v0.2", "weight": 1.0,
-                                              "role": "turbo"}]),
+        _eval_item("D1", "D", "画风 LoRA + euler 30 步（Tag）", tag_prompt, cfg=4.0,
+                   loras=list(style_lo)),
+        _eval_item("D2", "D", "画风 LoRA + euler 30 步（NL）", nl_prompt, cfg=4.0,
+                   loras=list(style_lo)),
+        _eval_item("D3", "D", "画风 LoRA + Turbo v0.2 12 步（Tag）", tag_prompt,
+                   cfg=1.0, steps=12,
+                   loras=list(style_lo) + [{"name": "turbo_lora_v0.2", "weight": 1.0,
+                                            "role": "turbo"}]),
+        _eval_item("D4", "D", "画风 LoRA + Turbo v0.2 12 步（NL）", nl_prompt,
+                   cfg=1.0, steps=12,
+                   loras=list(style_lo) + [{"name": "turbo_lora_v0.2", "weight": 1.0,
+                                            "role": "turbo"}]),
     ]
     return {
         "dataset": dataset,
         "trigger": t,
         "negative": EVAL_NEGATIVE,
         "seed": 20261218,
-        "note": "四个正交区块：A 风格/泛化/原生保留，B CFG 宽容度，C 叠层，D 底模与 Turbo 对照。禁止混入未训练的质量标签。",
+        "note": "四个正交区块：A 风格/泛化/原生保留，B CFG 宽容度，C 叠层，D 画风 LoRA 在 euler 与 Turbo 下的推理对照。禁止混入未训练的质量标签。",
         "items": items,
     }
 
@@ -448,6 +492,14 @@ def _write_summary(ds, rows: list[dict], files: list[Path], base_model: str | No
             f"{fmt(row['median_r_eff'], '{:.2f}')} | {fmt(row['median_e1'])} | "
             f"{fmt(row['cos_prev'], '{:.4f}')} | {fmt(row['norm_ratio'], '{:.2f}')} |"
         )
+    lines += ["", "## 硬门禁 FAIL", ""]
+    any_fail = False
+    for row in rows:
+        for text in row.get("fails", []):
+            any_fail = True
+            lines.append(f"- `{row['checkpoint']}` — {text}")
+    if not any_fail:
+        lines.append("- （无）")
     lines += ["", "## 告警", ""]
     any_warn = False
     for row in rows:
@@ -492,7 +544,10 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
             first_norm = cur["global_norm"]
         if first_norm and cur["global_norm"] > 1e-12:
             norm_ratio = cur["global_norm"] / first_norm
-        knee = bool(cos_prev is not None and cos_prev > 0.985
+        # 连续两档都保持高余弦才判 SATURATION_KNEE，避免单档随机波动误报。
+        prev_cos_prev = rows[-1]["cos_prev"] if rows else None
+        knee = bool(prev_cos_prev is not None and prev_cos_prev > 0.985
+                    and cos_prev is not None and cos_prev > 0.985
                     and norm_ratio is not None and norm_ratio > 2.0)
         row = {
             "checkpoint": cur["name"],
@@ -507,6 +562,7 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
             "cos_prev": cos_prev,
             "norm_ratio": norm_ratio,
             "saturation_knee": knee,
+            "fails": list(cur["fails"]),
             "warnings": list(cur["warnings"]),
             "recommended": False,
         }
@@ -533,11 +589,18 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
         writer = csv.DictWriter(fh, fieldnames=REPORT_FIELDS)
         writer.writeheader()
         for row in rows:
-            writer.writerow({
-                key: ("" if row[key] is None else
-                      (f"{row[key]:.6g}" if isinstance(row[key], float) else row[key]))
-                for key in REPORT_FIELDS
-            })
+            out = {}
+            for key in REPORT_FIELDS:
+                value = row.get(key)
+                if value is None:
+                    out[key] = ""
+                elif isinstance(value, (list, tuple)):
+                    out[key] = "; ".join(str(item) for item in value)
+                elif isinstance(value, float):
+                    out[key] = f"{value:.6g}"
+                else:
+                    out[key] = value
+            writer.writerow(out)
     summary = _write_summary(ds, rows, files, base_model)
     print(f"  报告 {report}")
     print(f"       {summary}")

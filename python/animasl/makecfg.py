@@ -350,20 +350,24 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
     # per-subset repeats: differentiated weighting when several folders are used
     reps: dict[str, int] = {}
     auto_repeats_note = ""
+    main_count = sum(int(s["count"]) for s in main_subsets)
     if repeats:
         reps = {k2: int(v) for k2, v in repeats.items()}
-    elif len(subsets) == 1:
-        reps[subsets[0]["name"]] = repeats_for(total)
+    elif len(main_subsets) == 1:
+        reps[main_subsets[0]["name"]] = repeats_for(main_count)
     else:
-        diff_ks = {s["name"]: _diff_k(s["name"]) for s in subsets}
+        # 只对主画风桶计算权重；protect/ 由后面的 22% 有效曝光配平统一赋值。
+        # 若把 protect 混进这里的 diff_ks/core 判定，diff* 会被误判为非差分桶，
+        # 或把字母序靠后的 protect 当成 core，导致主桶被压成 num_repeats=1。
+        diff_ks = {s["name"]: _diff_k(s["name"]) for s in main_subsets}
         if all(v is not None for v in diff_ks.values()):
             # kanzarin B2：桶名全是 diff<k>（或 diff<k>b）时不存在 "core" 桶概念，
             # 绝不能把 subsets[-1]（如 diff5）按 core 抬到 ×8 —— 直接按 1/√k 权重算。
             max_k = max(int(v) for v in diff_ks.values() if v is not None)
-            base = repeats_for(total)
+            base = repeats_for(main_count)
             if max_k >= 2 and base < 2:
                 base = min(8, max(4, math.ceil(math.sqrt(max_k))))
-            for s in subsets:
+            for s in main_subsets:
                 kv = int(diff_ks[s["name"]] or 1)
                 reps[s["name"]] = diff_repeats(base, kv)
             auto_repeats_note = (
@@ -372,14 +376,14 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
                 f"如需精确指定请传 --repeats 或 --subdirs name:repeats"
             )
         else:
-            base = repeats_for(total)
-            core = next((s["name"] for s in subsets
-                         if s["name"].lower() in ("core", "latest", "before")), subsets[-1]["name"])
-            for s in subsets:
+            base = repeats_for(main_count)
+            core = next((s["name"] for s in main_subsets
+                         if s["name"].lower() in ("core", "latest", "before")), main_subsets[-1]["name"])
+            for s in main_subsets:
                 reps[s["name"]] = base if s["name"] == core else 1
             # balance: core x repeat close to the largest other product, never below 1
-            biggest_other = max([s["count"] for s in subsets if s["name"] != core] or [0])
-            core_count = max([s["count"] for s in subsets if s["name"] == core] or [1])
+            biggest_other = max([s["count"] for s in main_subsets if s["name"] != core] or [0])
+            core_count = max([s["count"] for s in main_subsets if s["name"] == core] or [1])
             if biggest_other > core_count * reps[core]:
                 reps[core] = min(8, math.ceil(biggest_other / max(core_count, 1)))
 

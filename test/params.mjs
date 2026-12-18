@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, buildArgs, datasetFacts, resolvePython, stageParamError } from '../lib/run.js'
+import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, buildArgs, datasetFacts, resolvePython, resolveStagePython, stageParamError } from '../lib/run.js'
 import { registerAnimaTools } from '../lib/tools.js'
 
 const bundleRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -45,6 +45,30 @@ const fallbackPy = resolvePython({
 })
 check(fallbackPy === (process.platform === 'win32' ? 'python' : 'python3'),
   `解释器兜底按平台选择（${fallbackPy}）`)
+
+// audit 生成的是 BF16 权重，必须走带 torch/safetensors 的 ML venv（text/autotag 同理）。
+const routeTmp = mkdtempSync(join(tmpdir(), 'animasl-route-'))
+const fakePy = join(routeTmp, 'python.exe')
+const fakeMlPy = join(routeTmp, 'ml-python.exe')
+writeFileSync(fakePy, '')
+writeFileSync(fakeMlPy, '')
+const routeRuntime = {
+  config: () => ({
+    python: fakePy,
+    mlPython: fakeMlPy,
+    runtimeDir: join(routeTmp, 'no-runtime'),
+    pythonDir: join(routeTmp, 'no-python-dir'),
+    animaLoraDir: '',
+  }),
+}
+check(resolveStagePython(routeRuntime, 'audit') === fakeMlPy,
+  'audit 阶段路由到 ML Python（BF16 权重需要 torch/safetensors）')
+check(resolveStagePython(routeRuntime, 'text') === fakeMlPy
+  && resolveStagePython(routeRuntime, 'autotag') === fakeMlPy,
+  'text/autotag 仍路由到 ML Python')
+check(resolveStagePython(routeRuntime, 'makecfg') === fakePy,
+  'makecfg 仍走普通工具链 Python')
+rmSync(routeTmp, { recursive: true, force: true })
 
 // ---- 1. 该报错的组合 --------------------------------------------------------
 
