@@ -40,7 +40,7 @@ description: Anima 风格 LoRA 数据集流水线的总纲：阶段顺序与推�
 
 ### 保护切片：`protect/` / `reg/`（无触发词）
 
-Anima 过拟合会压死底模原生 `@artist`。建议把 20%~25% 的干净、内容多样的无关二次元插画放进 `protect/`（或 `reg/`、`protect_slice/`、`regularization/`）桶：`wash` 自动**不插触发词**，`verify` 不查触发词位置，`makecfg` 自动把该桶 `num_repeats` 固定为 **1**。保护切片的 caption 仍要详实打标，只是不加 `@my_style`；桶名可在 `wash_rules.json` 的 `protect_buckets` 里改。
+Anima 过拟合会压死底模原生 `@artist`。建议把 20%~25% 的干净、内容多样的无关二次元插画放进 `protect/`（或 `reg/`、`protect_slice/`、`regularization/`）桶：`wash` 自动**不插触发词**，`verify` 不查触发词位置。`makecfg` v0.3 会按主画风桶的加权有效曝光把保护桶自动配平到 **22%**：`r_prot = max(1, round(0.22/0.78 × W_main / N_prot))`；`r_prot > 3` 会在 preflight 告警（保护图太少、有背诵风险），并把实际占比 `p_actual` 用于总步数 `1/(1-p_actual)` 补偿。保护切片的 caption 仍要详实打标，只是不加 `@my_style`；桶名可在 `wash_rules.json` 的 `protect_buckets` 里改。
 
 ### 差分家族与 `diff<k>` 桶（families）
 
@@ -51,7 +51,7 @@ anima_stage(stage:"families", dataset:"X")              # dry-run：只算不搬
 anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整族搬进去、删同族重复
 ```
 
-四步：①**声明家族 + 异质子聚类**——yande.re 用 `parent_id` 链到根（同一棵 parent 树 = 一族）；**Fanbox 帖常含多幅不同画作，不再盲目把整个 `post_id` 合并为一族**，`service=="fanbox"` 默认按 256×256 灰度相关系数 `>= 0.40` 自动拆分子族（其余源可用 `splitCorr:0.40` 开启，存在低相关异质帖时也会打印告警）；没有元数据的图各自成族。②**跨源合并**——同一族在 yande.re 与 pawchive 各有一份时，`corr >= 0.85` 且分属不同声明家族就并成一族。③**同图去重**——同族内「同分辨率 + pHash ≤ 6 + SSIM ≥ `ssim`（默认 0.995）+ 三道局部差闸」判同一张，只留体积最大那份，**不传递**，apply 时落选者连 `.txt` 进 `_excluded/duplicates-family/`。④**按族建桶**——桶名 `diff<k>`，`k` = 该族去重后的实际张数；`repeats = max(1, round(base/√k))`。当总张数 ≥ 100 且存在多图差分族时，默认 `repeats_for=1` 会让 `round(1/√k)` 全部退化成 1，引擎会**自动抬升基数 `base` 下限**（`min(8, max(4, ceil(√max_k)))`）以保留差分权重比例，亦可用 `baseRepeats` 显式指定基数 `C`。
+四步：①**声明家族 + 异质子聚类**——yande.re 用 `parent_id` 链到根（同一棵 parent 树 = 一族）；**Fanbox 帖常含多幅不同画作，不再盲目把整个 `post_id` 合并为一族**，`service=="fanbox"` 默认按 256×256 灰度相关系数 `>= 0.40` 自动拆分子族（其余源可用 `splitCorr:0.40` 开启，存在低相关异质帖时也会打印告警）；没有元数据的图各自成族。②**跨源合并**——同一族在 yande.re 与 pawchive 各有一份时，`corr >= 0.85` 且分属不同声明家族就并成一族。③**同图去重**——同族内「同分辨率 + pHash ≤ 6 + SSIM ≥ `ssim`（默认 0.995）+ 三道局部差闸」判同一张，只留体积最大那份，**不传递**，apply 时落选者连 `.txt` 进 `_excluded/duplicates-family/`。④**按族建桶**——桶名 `diff<k>`，`k` = 该族去重后的实际张数；repeats 分段计算：`k≤4` 用 `max(1, round(base/√k))`，`k>4` 用 `max(1, floor(2·base/k))`（单族组权锁 ≤2.0×，避免 base=4/k=5 反弹到 2.50×）。当总张数 ≥ 100 且存在多图差分族时，默认 `repeats_for=1` 会让 `round(1/√k)` 全部退化成 1，引擎会**自动抬升基数 `base` 下限**（`min(8, max(4, ceil(√max_k)))`）以保留差分权重比例，亦可用 `baseRepeats` 显式指定基数 `C`。k>4 的族会在报告与终端提示在 curate 阶段剪至 ≤4 张。
 
 桶名就是 k 的好处：**一个桶里所有族的张数相同**，`makecfg` 会直接读取 `_pipeline/families.json` 顶层的 `repeats` 键。若手工拆出 `diff1b`/`diff2b` 或增删桶导致键集不符，`makecfg` 会打印显式告警并按 `1/√k` 公式回退（绝不再误把 `subsets[-1]` 当 `core` 抬到 ×8）；亦可用 `makecfg` 的 `repeats:"diff1:4,diff2:3"` 或 `subdirs:"diff1:4,diff2:3"`（`subdirs` 可与 `stage:"makecfg"` 正常同传且优先级高于 `families.json`）精确覆盖。
 
@@ -91,7 +91,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 ### 空间与冗余：跑批会不会堆垃圾
 
-**账本与报告几乎不长**：`per_image.json` 约 2.6KB/图（`history` 每张只留最近 30 次）、`rename_map.csv` 约 100B/图、各 `*_report.csv` 一次跑批原地覆盖。所以 142 张的数据集把 21 个阶段来回跑十几遍，`_pipeline/` 里的账本加起来仍是几百 KB。
+**账本与报告几乎不长**：`per_image.json` 约 2.6KB/图（`history` 每张只留最近 30 次）、`rename_map.csv` 约 100B/图、各 `*_report.csv` 一次跑批原地覆盖。所以 142 张的数据集把 22 个阶段来回跑十几遍，`_pipeline/` 里的账本加起来仍是几百 KB。
 
 **真正占空间的是三类有意的副本**（都用"能不能删"来权衡）：
 
@@ -118,7 +118,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 ## §2 阶段表与 I/O 契约
 
-**21 个阶段**。最后一列是「重跑会覆盖什么」——决定你能不能放心重跑；标 `只追加` 的多跑一次只是浪费，标 `覆盖` 的会抹掉人工修改。
+**22 个阶段**。最后一列是「重跑会覆盖什么」——决定你能不能放心重跑；标 `只追加` 的多跑一次只是浪费，标 `覆盖` 的会抹掉人工修改。
 
 | 阶段 | 工具调用 | 输入 | 产出 | 重跑会覆盖什么 |
 |---|---|---|---|---|
@@ -142,7 +142,8 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | verify | `anima_stage(stage:"verify", dataset:"X")` / `online:true` | 图桶里的 `*.txt` | wash_verify.csv | 覆盖报告（**只读**）。查形态 + 内容闸门 + **触发词位置与无空格校验** + **冲突族** + **水印区一致性**；支持 `wash_rules.json` 的 `ignore_issues` 项目级白名单 |
 | dict-check | `anima_stage(stage:"dict-check", dataset:"X")` / `tags:"a, b"` | caption 或显式标签 | 终端输出（不写盘） | 不存在时给**形近候选**或**同族高频标签**；被 danbooru 别名表能归一的会注明（`chinese_dress → qipao`、`onomatopoeia → sound effects`） |
 | synonyms | `anima_stage(stage:"synonyms", apply:true)` | —（走网络） | `tag_aliases` 那份 json（41k 条，落盘一次） | 拉 danbooru **活跃别名表**；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 重拉）。**新机器/首次做打标前跑一次** |
-| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 五件套 + **preflight.txt** | 支持显式 `subdirs:"name:repeats"`、`repeats:"diff1:4,diff2:3"` 与 `minBucketReso`/`maxBucketReso`/`bucketResoSteps` 三参；`shuffleTags:true` 开标签洗牌 + `caption_tag_dropout_rate=0.1` 并自动关闭 TE Cache，`nlMode:true` 写 `keep_tokens_separator="\|\|\|"`。style 默认 LR 从 **2e-5** 起步（外溢再降 1e-5）；`protect/` 桶固定 repeats=1。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶与 `families.json` 键集不符时告警并走 `1/√k` 公式 |
+| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 五件套 + **preflight.txt** | v0.3：`vramTier`（8g 默认 768+TE Cache；12g/24g 1024+洗牌+dropout 0.05）、`alphaMode`（默认 half 32/16）、`optimizer`（AdamW8bit `betas=(0.9,0.99)` / CAME）、`scheduler`（默认 constant_with_warmup）、`rfPreset`（detail 1.3/1.0，lighting 1.2/2.0）；默认步数制只写 `max_train_steps`/`save_every_n_steps`，显式 `epochs` 才写 `max_train_epochs`/`save_every_n_epochs`；保护桶按 22% 有效曝光自动配平（r>3 告警）；`U_eff` 预算写进 preflight/rationale。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶 k>4 用 `floor(2·base/k)` |
+| audit | `anima_stage(stage:"audit", dataset:"X", exportEvalMatrix:true)`（可传 `weights` / `baseModel`） | 训练产出的 `*.safetensors` | `_pipeline/audit_report.csv` + `audit_summary.md`（+ `eval_matrix.json`） | **纯 CPU、只读权重**。L1 硬门禁（NaN/Inf、`_orig_mod.`、`llm_adapter`、28 blocks/280 linears、DEAD_LAYER、final_layer/高秩 modulation）；L2 QR-Core Frobenius 范数、早/深层比 >1.15 告警、可选 `baseModel` 算 ρ_l；L3 SVD 有效秩 <4 / E1>0.60 / K99 压缩提示；L4 多档 `cos_prev>0.985` 且 `norm>2×` 标 SATURATION_KNEE 并推荐 2–3 个 A/B 档位。`weights` 省略时自动扫描 `output_dir/<name>_lora/*.safetensors` |
 
 顺序不是死板的：`text` 必须在 `rename` 前（rename 后文件名与 raw_posts.jsonl 的对应关系会断，text 报告就不好回溯）；`wash` 必须在 `rename` 后（caption 文件名跟新编号走）；`thumbs` 可以在 `screen` 前先跑一遍用于人工看；**`enrich` 要在 `text` 之前**（修补改像素 ⇒ md5 变了对不上原帖；local 图源没有 booru 标签时它是唯一的 A 源）。
 
@@ -240,10 +241,10 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 - **人数/关系（§8.3）**：`verify` 报 `count-conflict(solo vs 2girls)`，或一整批 caption 都没有人数标签时——人数只能看图（实测 52% 是多角色图而 booru 标签一个都没写），**不要用启发式兜底**；先按 `anima-style-lora-curate` 的「人数与关系必须看图」协议补，再重跑 `wash`+`verify`。
 - rank / LR / epochs 的最终取值（`makecfg` 会给推荐值 + rationale.md，等用户确认或改写）。
 
-## §5 训练阶段不在本流水线内
+## §5 训练与训练后体检
 
-本流水线到「生成训练配置三件套」为止。开跑训练、看 loss、采样验证是下一步的事：
-`cd /d E:\LoRA_Train\train_configs\<name>` 然后跑 `train_<name>.bat`。要动参数回 `anima-lora-config` skill。
+本流水线到「生成训练配置三件套」+「训练后 `audit` 静态体检」为止。开跑训练、看 loss、采样验证是下一步的事：
+`cd /d E:\LoRA_Train\train_configs\<name>` 然后跑 `train_<name>.bat`。跑完训练后用 `anima_stage(stage:"audit", dataset:"X", exportEvalMatrix:true)` 做零 GPU 静态体检（L1 硬门禁 / L2 QR-Core 范数 / L3 SVD 谱秩 / L4 多档轨迹拐点），产出 `_pipeline/audit_report.csv`、`audit_summary.md` 和 14 项验图矩阵；要动参数回 `anima-lora-config` skill。
 
 ## §6 常见故障
 

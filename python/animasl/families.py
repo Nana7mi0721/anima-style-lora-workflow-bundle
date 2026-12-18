@@ -24,8 +24,10 @@ ruzhai 那批 424 张的真实使用里，八成工时耗在插件没覆盖的�
    时它几乎不动 —— 实测真实画作上贴 6% 宽的小块，SSIM 还有 0.95~0.986，而 8% 面积以下的
    改动能轻松越过 0.995。所以再加三道局部闸（8x8 分块的**最大**平均差 + 最大像素差 +
    全图平均差），落选一张真差分的代价是丢数据，宁可留着。
-4. **按族建桶**：桶名 `diff<k>`，k = 该族去重后实际张数；`repeats = round(base/sqrt(k))`，
-   base 取 `makecfg.repeats_for(去重后总张数)`，k=1 时 repeats=base。桶名即 k 的好处：
+4. **按族建桶**：桶名 `diff<k>`，k = 该族去重后实际张数；repeats 采用分段规则
+   `k <= 4: max(1, round(base/√k))`、`k > 4: max(1, floor(2.0*base/k))`，
+   base 取 `makecfg.repeats_for(去重后总张数)`，k=1 时 repeats=base。k>4 的族会在
+   报告与终端里追加「建议在 curate 阶段剪至 ≤4 张」的提示。桶名即 k 的好处：
    一个桶里所有族的张数一样，makecfg 只需要一个 repeats。
 
 报告写两份（**dry-run 也写**：预演也要能看结论）：
@@ -650,6 +652,8 @@ def _effective_base_repeats(total_kept: int, max_k: int, base_repeats: int = 0) 
 def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
             params: dict, apply: bool, base_repeats: int = 0) -> dict:
     """分桶 + repeats + 写报告（+ apply 时真的搬文件）。"""
+    from .makecfg import diff_repeats
+
     total_before = len(files)
     total_kept = sum(len(p["kept"]) for p in plans)
     dups = sum(len(p["dropped"]) for p in plans)
@@ -663,10 +667,19 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
     for plan in orders:
         k = len(plan["kept"])
         plan["bucket"] = f"diff{k}"
-        # round(base/sqrt(k))：k 越大单族能贡献的重复越少；max(1,...) 兜住
-        # base=1 且 k>=5 时 round 给 0 的情况（训练里 repeats=0 等于把这组丢了）
-        plan["repeats"] = max(1, int(round(base / math.sqrt(k)))) if k else 0
+        # k<=4 走 round(base/√k)；k>4 改用 floor(2*base/k) 硬截断 —— 否则
+        # base=4,k=5 会 round(1.6)=2（组权 2.50×）、base=8,k=6 会 round(2.67)=3（2.25×）。
+        plan["repeats"] = diff_repeats(base, k) if k else 0
         plan["key"] = _family_key(plan["declared"], used)
+
+    oversized = [plan for plan in orders if len(plan["kept"]) > 4]
+    prune_hint = ""
+    if oversized:
+        prune_hint = (
+            f"存在 {len(oversized)} 个 k>4 的差分族（最大 k={max_k}）：单族权重已按 "
+            f"max(1, floor(2.0*base/k)) 截断到 ≤2.0×，但近重复构图对 2B DiT 仍然有害；"
+            f"建议在 curate 阶段把每族剪到 ≤4 张（多余差分对画风学习边际收益很低）。"
+        )
 
     moved = moved_dup = 0
     if apply:
@@ -757,6 +770,8 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
         "base_repeats": base,
         "base_repeats_note": base_note,
         "totals": {"families": len(orders), "duplicates": dups},
+        "repeats_formula": "k<=4: max(1, round(base/sqrt(k))); k>4: max(1, floor(2.0*base/k))",
+        "prune_hint": prune_hint,
         "repeats": bucket_repeats,
         "buckets": {name: {"families": len(items), "repeats": items[0]["repeats"]}
                     for name, items in sorted(by_bucket.items(),
@@ -771,6 +786,8 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
 
     print(f"[families] {len(orders)} 族  {total_before} 张 -> {total_kept} 张"
           f"（同图去重 {dups} 张）  base repeats {base}")
+    if prune_hint:
+        print(f"  ⚠️ {prune_hint}")
     for name, items in sorted(by_bucket.items(), key=lambda kv: bucket_no(kv[0])):
         print(f"  {name}  {len(items)} 族 x{len(items[0]['kept'])} 张  "
               f"repeats={items[0]['repeats']}")
@@ -785,7 +802,7 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
             "images_after": total_kept, "duplicates": dups,
             "buckets": {name: len(items) for name, items in by_bucket.items()},
             "repeats": {name: items[0]["repeats"] for name, items in by_bucket.items()},
-            "applied": bool(apply)}
+            "applied": bool(apply), "prune_hint": prune_hint}
 
 
 # --------------------------------------------------------------------------

@@ -13,7 +13,7 @@ DSH 插件 + skill + agent 预设：**Anima 风格 LoRA 全流程**（下载 →
 | agent 预设 `anima-style-lora`（显示名「Anima风格LoRA全流程」） | 带专属 persona 的 agent 组合；`skill-filesystem` 通过 `customSkillDirs` 挂载本包的 `skills/` |
 | 3 个 skill | `anima-style-lora-pipeline`（总纲）/ `-source`（选源下载）/ `-curate`（筛选 + 文字修补 + 视觉复核） |
 | 设置页（浏览器半侧 + 宿主路由 `/anima-lora/api`） | 在 DSH 设置里直接改全部配置项（含凭据），写进 `<home>/.animasl/animasl.config.json`，下次调用即生效 |
-| Python 工具箱 `python/animasl/` | 21 个阶段的确定性实现，可脱离 DSH 直接用 CLI 跑：`python -m animasl.cli --home E:/LoRA_Train <stage>` |
+| Python 工具箱 `python/animasl/` | 22 个阶段的确定性实现，可脱离 DSH 直接用 CLI 跑：`python -m animasl.cli --home E:/LoRA_Train <stage>` |
 
 ### 长任务进度与取消
 
@@ -78,8 +78,9 @@ npm run test:py       # 离线：Cloudflare 挑战识别 + curl 参数 + cookie 
 npm run test:params   # 离线：参数矩阵（哪些阶段不吃 apply）+ 两个工具的返回 schema 一致 + 图桶扫描
 npm run test:jobs     # 离线：@@PROGRESS 解析 + jobs.json 持久化/重启恢复 + anima_job cancel
 npm run test:skills   # 离线：anima_doctor 的外部 Skill 检查（ANIMASL_SKILLS_DIR / $DSH_HOME/skills）
+npm run test:audit    # 离线：合成 safetensors 跑 L1/L2/L3/L4 + 14 项验图矩阵
 npm run test:pipeline # 离线端到端：init→…→verify→dict-check→makecfg（临时数据集，跑完自删）
-npm run test:all      # 上面全部（check:patch + params + jobs + skills + client + route + py + pipeline + smoke）
+npm run test:all      # 上面全部（按 package.json 的 test:all 顺序串行跑一遍）
 ```
 
 `npm run test:py` / `test:pipeline` 需要带 `requests` / `Pillow` 的解释器（本机是
@@ -180,7 +181,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 
 插件的 `config`（在 profile 的 `cordis.patch.yml` 里改）：`home` / `pythonDir` / `python` / `mlPython` / `runtimeDir` / `animaLoraDir` / `timeoutMs` / `longTimeoutMs`。
 
-## 二十一个阶段
+## 二十二个阶段
 
 ### 图桶：根下任何含图的子目录都是数据
 
@@ -188,7 +189,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 
 现在：**根下任何含图的子目录都自动算图桶**（跳过 `_`/`.` 前缀与 `00_raw`/`thumbs`/`masks`/`orig_text`；空目录不算），`images/` 排在最前。所有阶段默认扫全部桶，caption 与图**同目录**；只想处理某个子集就传 `workSet:"clean,watermark"`，给错名字会报错并列出自动发现的桶。`makecfg` 另外按内容指纹跨桶去重（硬链接/副本只算一次），整桶都是副本时跳过并说明。
 
-`protect/`（或 `reg/` / `protect_slice/` / `regularization/`）是**无触发词保护切片**专用桶：`wash` 不往里插触发词、`verify` 不查触发词位置、`makecfg` 固定该桶 `num_repeats=1`，用来放 20%~25% 不带 `@my_style` 的干净插画，防止画风 LoRA 压死底模原生 `@artist`。桶名可在 `_pipeline/wash_rules.json` 的 `protect_buckets` 里改。
+`protect/`（或 `reg/` / `protect_slice/` / `regularization/`）是**无触发词保护切片**专用桶：`wash` 不往里插触发词、`verify` 不查触发词位置。`makecfg` v0.3 不再把保护桶硬锁为 1，而是按主画风桶的加权有效曝光自动配平到 **22%**（`r_prot = max(1, round(0.22/0.78 × W_main/N_prot))`）；`r_prot > 3` 会告警提示扩充保护图，并把实际占比 `p_actual` 写进 preflight / rationale，用于总步数 `1/(1-p_actual)` 补偿。桶名可在 `_pipeline/wash_rules.json` 的 `protect_buckets` 里改。
 
 **根目录散图**（直接躺在数据集根下、不属于任何子目录的裸图）**不算图桶**——所以几百张成品如果直接 dump 在根目录，工具同样会 `images=0`、`makecfg` 直接「没有找到任何图片」。现在 `anima_status` / `anima_doctor` / `makecfg` 的 `preflight.txt` 都会先报一行「根目录散图 N 张未识别」，避免再被无视；`00_raw` 与所有图桶都为空时，`rename --apply` 会把这些散图**当作待整理素材直接并入 `images/` 并编号**（dry-run 只预演，同名 `.txt` 边车跟着搬）。有图桶时则只警告、不擅自搬动。
 
@@ -213,7 +214,8 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 | `verify` | `online`、`sample`、`trigger`、`workSet` | `wash_verify.csv`（含 `severity/errors/warns` 三列，**冲突族算 warn、不计入「违反硬约束」**）；§3 形态 + §9 内容闸门（BANNED 残留、否定式、质量词、人数一致性、**冲突族**、水印区与修补状态一致性、图-txt 配对、触发词位置） |
 | `dict-check` | 不给 `tags` 就查现有 caption（只按逗号切，多词标签不会被拆） | 终端输出：存在 / 别名可归一 / `post_count=0`（幻觉标签）/ 词典外 + 形近候选或同族高频标签，各带"出现在几张图里"；`safe/sensitive/explicit/nsfw` 等**评级词内置白名单**单列一行，不再报「词典里没有」 |
 | `synonyms` | `apply`、`refresh`、`limit` | 从 danbooru 拉一份**活跃别名表**（实测 41,423 条 / 42 页）存成 `tag_aliases`；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 才重拉）。拉一次存下来，之后纯离线 |
-| `makecfg` | `kind`(style/character/object/scene/clothing)、`trigger`、`name`、`subdirs`、`dim`、`lr`、`epochs`、`resolution`、`dedupMode`（`fingerprint`/`content`/`none`）、`phashDistance`、`allowOutOfBand`、`shuffleTags`、`nlMode`、`keepBackups` | 四件套 + `resume_<name>.bat` + `preflight.txt`；自动发现图桶 + 跨桶去重；`shuffleTags` / `nlMode` 自动关闭 TE Cache，`protect/` 桶 repeats=1；四件套内容没变就不重写、备份按「代」清理（留 1 代），`preflight.txt` 是报告、原地刷新不备份 |
+| `makecfg` | `kind`、`trigger`、`name`、`subdirs`、`dim`、`lr`、`epochs`、`resolution`、`vramTier`（8g/12g/24g）、`alpha`/`alphaMode`、`optimizer`（adamw8bit/came）、`scheduler`、`rfPreset`（detail/lighting）、`maxSteps`/`saveEveryNSteps`、`dedupMode`、`phashDistance`、`allowOutOfBand`、`shuffleTags`、`nlMode`、`keepBackups` | 四件套 + `resume_<name>.bat` + `preflight.txt`；v0.3：8g 默认 768px+TE Cache，12g/24g 默认 1024px+动态洗牌（caption dropout 0.05）；默认步数制只写 `max_train_steps`/`save_every_n_steps`，显式 `epochs` 才切 epoch 制；保护桶按 22% 有效曝光自动配平；四件套内容没变就不重写、备份按「代」清理（留 1 代），`preflight.txt` 是报告、原地刷新不备份 |
+| `audit` | `weights`（文件/目录，省略自动扫描）、`baseModel`（算 ρ_l）、`exportEvalMatrix` | 零 GPU 静态体检：L1 硬门禁（NaN/Inf、`_orig_mod.`、`llm_adapter`、28 blocks/280 linears、DEAD_LAYER、final_layer/高秩 modulation）+ L2 QR-Core 范数/早深层比 + L3 SVD 有效秩/能量集中度 + L4 多档轨迹余弦与范数拐点；输出 `_pipeline/audit_report.csv`、`audit_summary.md`，可选 `eval_matrix.json`（14 项 A/B/C/D 验图矩阵） |
 
 **写盘语义按阶段分三类**（传了不支持的参数会在**执行前**报错，错误里列出该阶段支持的参数）：
 
@@ -233,7 +235,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 1. **声明家族**：yande 用 `parent_id` 链到根；pawchive 用帖子的 `post_id` 当声明家族（同帖的 attachments 天然同族）。
 2. **跨源合并**：256×256 灰度、每块去均值、L2 归一化后算相关系数，`corr`（默认 0.85）以上并查集合并 —— yande 与 pawchive 的同一组差分会被并成一族（实测 51 组）。
 3. **同图去重**：同族内先 pHash ≤ `phashDistance`(6)、再全图 SSIM ≥ `ssim`(0.995)、最后用 `mean / max / 8×8 块` 局部差复核。全图 SSIM 对「只改了一小块」不敏感（16×16 黑块能把 SSIM 推到 0.99529 越过门槛），只看它会误合并。保留体积最大的一份，其余 `apply` 时移入 `_excluded/duplicates-family/`（实测 424 → 283 张）。
-4. **按族实际张数建桶**：族有 k 张就进 `diff<k>/`，`repeats = max(1, round(base/√k))`（k=1 时就是 base），权重随族大小收敛；`families.json` 记录桶与 repeats，`makecfg` 在子集全是 `diff<数字>` 时自动采用它（桶集合对不上就退回普通算法并说明）。
+4. **按族实际张数建桶**：族有 k 张就进 `diff<k>/`，repeats 用分段规则 `k≤4: max(1, round(base/√k))`、`k>4: max(1, floor(2·base/k))`（k=1 时就是 base），把单族组权硬锁在 ≤2.0×，避免 `base=4,k=5` 反弹到 2.50×；k>4 的族会在报告与终端提示「curate 阶段剪至 ≤4 张」。`families.json` 记录桶与 repeats，`makecfg` 在子集全是 `diff<数字>` 时自动采用它（桶集合对不上就退回普通算法并说明）。
 
 `apply` 才移动文件；dry-run 也写 `_pipeline/families_report.csv` 与 `_pipeline/families.json`。同参数重复跑会复用上次结果，`rebuild:true` 强制重算。
 
@@ -386,15 +388,17 @@ wash   →  caption 的来源 A（booru 标签）+ 来源 C（同名 .txt sideca
 
 ## 训练配置：四件套 + preflight.txt
 
-`makecfg` 依据用户自己的《Anima_LoRA_调参指南》+ Anima Base v1.0 调研文档：Rank–LR 联动（风格 100+ 张 → dim 32；默认 **lr 2e-5** 起步，外溢再降 1e-5）、曝光量算 steps、差异化 repeat、显存档。
+`makecfg` v0.3 依据《Anima 画风 LoRA 配参方法论》+ `anima_train_network.py --help` 实测参数名：`--vram-tier` 显存档位（**8g 默认 768px + TE Cache**；12g/24g 默认 1024px + 动态洗牌与 `caption_dropout_rate=0.05`）、`alphaMode` half/full（默认 32/16）、`AdamW8bit`（`betas=(0.9,0.99)`）/ `CAME`、`constant_with_warmup` / `cosine`、`rfPreset`（detail=`sigmoid_scale 1.3`/`shift 1.0`，lighting=`1.2`/`2.0`）、`U_eff` 有效预算告警。默认步数制只写 `max_train_steps` / `save_every_n_steps`（绝不写 `max_train_epochs`，防止训练器用它覆盖步数）；显式 `epochs` 才切 epoch 制。
 
-生成物严格不含 Anima 无效参数（`noise_offset`、`min_snr_gamma`）；默认 `shuffle_caption=false` + TE Cache 开着，传 `shuffleTags`（纯标签洗牌）或 `nlMode`（`|||` 分隔 Tags+NL）时自动切到 `shuffle_caption=true` / `caption_tag_dropout_rate=0.1` 并关闭 `cache_text_encoder_outputs`（trainer 强制互斥），`network_module` 恒 `networks.lora_anima`。默认 `resolution=[1280,1280]`（与既有 11 个可跑配置一致；8GB OOM 时退 1024）。
+生成物严格不含 Anima 无效参数（`timestep_sampling`、`noise_offset`、`min_snr_gamma`、`debiased_estimation_loss`、`flux_shift`、`network_reg_dims`、`network_reg_lrs`）；`network_module` 恒 `networks.lora_anima`，`text_encoder_lr=0` / `llm_adapter_lr=0` / `network_train_unet_only=true` / `max_grad_norm=1.0` / `mixed_precision=bf16`。`shuffleTags` / `nlMode` / 12g+ 自动切到 `shuffle_caption=true` / `caption_tag_dropout_rate=0.1` / `caption_dropout_rate=0.05` 并关闭 `cache_text_encoder_outputs`（trainer 强制互斥）。
 
 每次还会写一份 **`preflight.txt`**（开跑前的体检单）：图片数与各子集 repeats、caption 合规率（标签数 min/avg/max、<20 / >45 计数、触发词不在首位）、**词典外与 `post_count=0` 的标签清单**、rank/LR/epochs→steps/save_every 的推导过程、分辨率与 batch，以及**与上一版配置的逐字段差异**（首版没有旧文件时不输出差异段）。差异段现在是真逐键 diff 两份 toml（stage1 + dataset 的 `[[datasets.subsets]]`），「10 个桶改成 7 个桶」这种变化能看出来；标签统计也从工作集 caption 现数，不再从空的中间表读出恒 0。这样"这版配置为什么这么写、跟上次差在哪"不用再翻聊天记录。
 
 **LR 超出该 rank 的建议区间会直接报错**（不再静默收紧）：报错文案会给出区间，要么用区间内的值，要么显式 `allowOutOfBand:true`——那时**不改值**、只在 preflight 与终端打一行警告。真实使用里给过 `lr 5e-05 / dim 16`，旧版把它悄悄改成 `8e-05`，用户没看见。
 
-生成物里还有两件为「中断/续训」准备的东西：① `save_state = true` 默认打开（优化器/调度器状态只有几十 MB，中断后能真续训，不用从权重重启丢动量）；② 同目录的 `resume_<name>.bat`：`--resume state-*.pt --save_state --output_name <name>_resume --max_train_epochs <总轮数>`，注释写清「总轮数不是再训几轮」与「不改 output_name 会覆盖旧 checkpoint」。`epochs` 显式给的值现在**一律照用**，只有自动推导取偶、或 `save_every_n_epochs` 必须整除 epochs 而调整时才打印 `epochs_note`（终端 + preflight + rationale 都写）。
+生成物里还有两件为「中断/续训」准备的东西：① `save_state = true` 默认打开（优化器/调度器状态只有几十 MB，中断后能真续训，不用从权重重启丢动量）；② 同目录的 `resume_<name>.bat`：步数制续训传 `--max_train_steps <总步数>`、epoch 制传 `--max_train_epochs <总轮数>`，并改 `--output_name` 防止覆盖旧 checkpoint。`epochs` 显式给的值**一律照用**；只有 `save_every_n_epochs` 必须整除 epochs 而调整时才打印 `epochs_note`。
+
+`audit` 阶段完全纯 CPU：用 `safetensors` + `numpy` 读 LoRA 权重，做四级静态体检并给出 SATURATION_KNEE 候选档；`exportEvalMatrix:true` 生成 14–16 项标准验图清单（A 风格/泛化/原生保留、B CFG 扫描、C 叠层、D 底模/Turbo 对照），负向统一为 `worst quality, low quality, blurry, jpeg artifacts, watermark`，不会混入未训练的 `score_9`。
 
 `makecfg` 重跑不会堆垃圾：**四件套逐文件比对内容，没变就不重写、不备份**（`rationale.md` 里的「生成时间」不算内容变化），全都一样就打印「配置与现有文件完全一致，未写盘」；真的变了才把旧文件改名成 `<名字>.bak<时分秒>`（`force:true` 则不备份），并且 `.bak` 按**代**清理（默认只留最近 1 代，`keepBackups` / `hygiene.makecfg_backups` 可调）。**`preflight.txt` 是报告**：原地覆盖刷新，不进备份、不占一代 —— 同一份配置反复跑，磁盘上始终只有四件套 + 一份体检单。
 

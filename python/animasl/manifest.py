@@ -21,6 +21,7 @@ STAGES = [
     "wash",
     "review",
     "config",
+    "audit",
 ]
 
 STAGE_DOC = {
@@ -37,6 +38,7 @@ STAGE_DOC = {
     "wash": "规则引擎洗标（零 token）",
     "review": "视觉子代理复核回填（人数/关系/构图/体位）",
     "config": "生成训练配置三件套",
+    "audit": "训练后静态体检（L1/L2/L3/L4）+ 验图矩阵",
 }
 
 

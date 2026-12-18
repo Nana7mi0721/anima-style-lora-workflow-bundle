@@ -695,8 +695,9 @@ check(_p3["max_train_epochs"] % _p3["save_every_n_epochs"] == 0,
       f"A2: save_every 必须整除 epochs（{_p3['save_every_n_epochs']} / {_p3['max_train_epochs']}）")
 _p_auto = _makecfg3.plan(None, [{"name": "latest", "count": 2}, {"name": "before", "count": 1}],
                           allow_out_of_band=True)
-check(_p_auto["max_train_epochs"] == 6 and "自动推导 5 -> 6" in _p_auto["epochs_note"],
-      f"A2: 自动推导取偶时 note 说明原因（{_p_auto['max_train_epochs']} / {_p_auto['epochs_note']!r}）")
+check(_p_auto["train_mode"] == "steps" and _p_auto["max_train_epochs"] is None
+      and _p_auto["max_train_steps"] is not None,
+      f"A2: 不传 epochs 时默认步数制（{_p_auto['train_mode']} / {_p_auto['max_train_steps']}）")
 
 # A3：子桶变化必须在差异段里看得见（旧实现只比 stage1 扁平 key，10 桶改 7 桶报「（无）」）
 _old_ds = ('[[datasets.subsets]]\nimage_dir = "E:/x/clean"\nnum_repeats = 2\n'

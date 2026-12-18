@@ -91,8 +91,8 @@ def main() -> int:
     print("\n[3] makecfg 训练配置联动")
     p = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
                      kind="style")
-    check(abs(p["learning_rate"] - 2e-5) < 1e-12,
-          f"style 默认 LR 从 2e-5 起步（实际 {p['learning_rate']:g}）")
+    check(abs(p["learning_rate"] - 3.2e-5) < 1e-12,
+          f"style half-alpha 默认 LR 3.2e-5（实际 {p['learning_rate']:g}）")
     p2 = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
                       kind="style", shuffle_tags=True, nl_mode=True)
     paths = {"dit": "D", "qwen3": "Q", "vae": "V", "output_dir": "O",
@@ -103,13 +103,15 @@ def main() -> int:
           "shuffle/NL 模式自动关闭 TE Cache")
     check("shuffle_caption = true" in dataset and "caption_tag_dropout_rate = 0.1" in dataset,
           "dataset.toml 打开洗牌与 dropout")
+    check("caption_dropout_rate = 0.05" in dataset,
+          "洗牌模式追加 caption_dropout_rate = 0.05")
     check('keep_tokens_separator = "|||"' in dataset,
           "NL 模式写入 keep_tokens_separator")
     p3 = makecfg.plan(None, [{"name": "protect", "count": 10, "path": Path(".")},
                              {"name": "images", "count": 10, "path": Path(".")}],
                       allow_out_of_band=True)
     check(p3["repeats"].get("protect") == 1,
-          f"保护切片固定 num_repeats=1（实际 {p3['repeats']}）")
+          f"10 主图 + 10 保护图按 22% 配平为 r=1（实际 {p3['repeats']}）")
     check(wash.is_protect_bucket("protect", style_rules)
           and not wash.is_protect_bucket("images", style_rules),
           "保护桶识别正确")
@@ -144,6 +146,68 @@ def main() -> int:
           "部分图片缺 masks_loss 时不写 conditioning_data_dir")
     check("masked_loss = true" not in stage1_partial,
           "没有 subset 完整覆盖 masks_loss 时不写 masked_loss=true")
+
+    print("\n[5] WO-17/18 v0.3 配参规则")
+    protect_split = makecfg.plan(
+        None,
+        [{"name": "diff1", "count": 100, "path": Path(".")},
+         {"name": "protect", "count": 30, "path": Path(".")}],
+        kind="style", repeats={"diff1": 4},
+    )
+    check(protect_split["protect_repeats"] == 4,
+          f"100 主图×4 + 30 protect -> r_prot=4（{protect_split['protect_repeats']}）")
+    check(abs(protect_split["p_actual"] - 0.2308) < 0.001,
+          f"保护切片实际占比≈23.1%（{protect_split['p_actual']:.4f}）")
+    check("保护切片" in protect_split["repeats_warn"] and "> 3" in protect_split["repeats_warn"],
+          "r_prot>3 触发扩图告警")
+    check(makecfg.diff_repeats(4, 5) == 1 and makecfg.diff_repeats(8, 6) == 2,
+          "k>4 截断：floor(2*base/k)（base4/k5=1，base8/k6=2）")
+
+    p8 = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
+                      kind="style", vram_tier="8g")
+    p12 = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
+                       kind="style", vram_tier="12g")
+    check(p8["resolution"] == 768 and p8["shuffle_tags"] is False,
+          f"8g 档默认 768 且 TE Cache 开启（{p8['resolution']}/{p8['shuffle_tags']}）")
+    check(p12["resolution"] == 1024 and p12["shuffle_tags"] is True
+          and p12["caption_dropout_rate"] == 0.05,
+          f"12g 档默认 1024 + 动态洗牌/丢弃（{p12['resolution']}/{p12['shuffle_tags']}）")
+
+    stage1_default = makecfg._toml_stage1(p8, paths, Path("cfg"), "demo")
+    check("max_train_steps" in stage1_default and "max_train_epochs" not in stage1_default,
+          "默认步数制只写 max_train_steps，不写 max_train_epochs")
+    check('save_every_n_steps = ' in stage1_default
+          and "save_every_n_epochs" not in stage1_default,
+          "默认步数制只写 save_every_n_steps")
+    check('sigmoid_scale = 1.3' in stage1_default
+          and 'discrete_flow_shift = 1.0' in stage1_default
+          and 'weighting_scheme = "none"' in stage1_default,
+          "detail 预设写入正确 RF 键名")
+    check('lr_scheduler = "constant_with_warmup"' in stage1_default
+          and 'betas=(0.9,0.99)' in stage1_default,
+          "默认 constant_with_warmup + AdamW betas")
+    for bad_key in ("timestep_sampling", "noise_offset", "min_snr_gamma",
+                    "debiased_estimation_loss", "flux_shift",
+                    "network_reg_dims", "network_reg_lrs"):
+        check(bad_key not in stage1_default, f"不生成 Anima 无效键 {bad_key}")
+
+    p_epoch = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
+                           kind="style", epochs=10)
+    stage1_epoch = makecfg._toml_stage1(p_epoch, paths, Path("cfg"), "demo")
+    check(p_epoch["train_mode"] == "epoch"
+          and "max_train_epochs = 10" in stage1_epoch
+          and "max_train_steps" not in stage1_epoch,
+          "显式 --epochs 切回 epoch 模式且不写 max_train_steps")
+
+    p_light = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
+                           kind="style", rf_preset="lighting")
+    stage1_light = makecfg._toml_stage1(p_light, paths, Path("cfg"), "demo")
+    check('sigmoid_scale = 1.2' in stage1_light and 'discrete_flow_shift = 2.0' in stage1_light,
+          "lighting 预设写入 1.2 / 2.0")
+    p_hot = makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
+                         kind="style", lr=1e-4, dim=16, alpha=16, max_steps=5000)
+    check(p_hot["u_eff"] > 0.25 and "灾难性遗忘" in p_hot["budget_warn"],
+          f"U_eff>0.25 触发遗忘红灯（{p_hot['u_eff']:.2f}）")
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
 

@@ -118,6 +118,26 @@ check(woArgv.includes('--export-loss-masks'), 'text exportLossMasks 下发')
 woArgv = argvOf({ stage: 'makecfg', dataset: 'd', maskedLoss: true })
 check(woArgv.includes('--masked-loss'), 'makecfg maskedLoss 下发')
 
+// WO-18/WO-19/WO-20：v0.3 配参参数与 audit 阶段 argv 契约
+const wo18 = argvOf({
+  stage: 'makecfg', dataset: 'd', vramTier: '12g', alpha: 24, alphaMode: 'full',
+  optimizer: 'came', scheduler: 'cosine', rfPreset: 'lighting', maxSteps: 2400,
+  saveEveryNSteps: 300,
+})
+for (const [flag, value] of [
+  ['--vram-tier', '12g'], ['--alpha', '24'], ['--alpha-mode', 'full'],
+  ['--optimizer', 'came'], ['--scheduler', 'cosine'], ['--rf-preset', 'lighting'],
+  ['--max-steps', '2400'], ['--save-every-n-steps', '300'],
+]) {
+  check(wo18.includes(flag) && valueOf(wo18, flag) === value, `makecfg ${flag} 下发`)
+}
+const auditArgv = argvOf({
+  stage: 'audit', dataset: 'd', weights: 'W', baseModel: 'B', exportEvalMatrix: true,
+})
+check(auditArgv.includes('audit') && valueOf(auditArgv, '--weights') === 'W'
+  && valueOf(auditArgv, '--base-model') === 'B'
+  && auditArgv.includes('--export-eval-matrix'), 'audit 阶段参数下发')
+
 // ---- 3. 工具声明 vs STAGE_PARAMS -------------------------------------------
 
 const defs = new Map()

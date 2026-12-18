@@ -21,6 +21,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import audit as auditmod
 from . import autotag
 from . import config as cfgmod
 from . import curate, dicts, enrich, fetch, makecfg, manifest, net, wash
@@ -272,12 +273,30 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dim", type=int, default=0)
     sp.add_argument("--lr", type=float, default=0.0)
     sp.add_argument("--epochs", type=int, default=0)
-    sp.add_argument("--resolution", type=int, default=1280)
+    sp.add_argument("--resolution", type=int, default=None,
+                    help="训练分辨率（省略按 --vram-tier：8g=768，12g/24g=1024）")
+    sp.add_argument("--vram-tier", default="", choices=["", "8g", "12g", "24g"],
+                    help="显存档位（默认读配置 makecfg.vram_tier，未配置=8g）")
+    sp.add_argument("--alpha", type=int, default=0,
+                    help="network_alpha（0=自动；style 默认 half=dim//2）")
+    sp.add_argument("--alpha-mode", default="half", choices=["half", "full"],
+                    help="alpha 自动模式：half=dim//2（默认，32/16），full=dim（32/32）")
+    sp.add_argument("--optimizer", default="adamw8bit", choices=["adamw8bit", "came"],
+                    help="优化器：adamw8bit（默认）/ came")
+    sp.add_argument("--scheduler", default="constant_with_warmup",
+                    choices=["constant_with_warmup", "cosine"],
+                    help="学习率调度器（默认 constant_with_warmup）")
+    sp.add_argument("--rf-preset", default="detail", choices=["detail", "lighting"],
+                    help="Rectified Flow 时间步预设：detail（默认）/ lighting")
+    sp.add_argument("--max-steps", type=int, default=0,
+                    help="显式总步数（0=自动；与 --epochs 二选一）")
+    sp.add_argument("--save-every-n-steps", type=int, default=0,
+                    help="步数制存盘间隔（0=自动：clip(round50(S/8),200,500)）")
     sp.add_argument("--min-bucket-reso", type=int, default=640, help="dataset.toml 的 min_bucket_reso（默认 640）")
     sp.add_argument("--max-bucket-reso", type=int, default=0, help="dataset.toml 的 max_bucket_reso（0=跟随 resolution）")
-    sp.add_argument("--bucket-reso-steps", type=int, default=64, help="dataset.toml 的 bucket_reso_steps（默认 64，可设 16/32）")
+    sp.add_argument("--bucket-reso-steps", type=int, default=0, help="dataset.toml 的 bucket_reso_steps（0=自动：batch=1 -> 32，batch>=2 -> 64；必须是 16 的倍数）")
     sp.add_argument("--batch", type=int, default=1)
-    sp.add_argument("--grad-accum", type=int, default=1)
+    sp.add_argument("--grad-accum", type=int, default=0, help="梯度累积（0=自动：N_eff<=80 -> 2，>80 -> 4）")
     sp.add_argument("--dataset-dir", default="")
     sp.add_argument("--trigger", default="")
     sp.add_argument("--force", action="store_true")
@@ -301,6 +320,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--phash-distance", type=int, default=4,
                     help="--dedup-mode content 的汉明距离阈值（默认 4，与 dedup 阶段一致）")
     _apply(sp)
+
+    sp = add("audit", "训练后 CPU 静态体检（L1/L2/L3/L4）并可选导出四维验图矩阵")
+    sp.add_argument("--weights", default="",
+                    help="权重文件或目录（省略自动扫描 <output_dir>/<name>_lora/*.safetensors）")
+    sp.add_argument("--base-model", default="",
+                    help="底模 DiT safetensors（用于计算相对扰动比 ρ_l；省略跳过）")
+    sp.add_argument("--export-eval-matrix", action="store_true",
+                    help="导出 _pipeline/eval_matrix.json（14 项标准验图配置）")
 
     sp = add("doctor", "检查环境：python / torch / rfdetr / 模型 / 代理 / 词典", required=False)
     sp.add_argument("--proxies", action="store_true",
@@ -1036,12 +1063,23 @@ def main(argv: list[str] | None = None) -> int:
                             max_bucket_reso=args.max_bucket_reso,
                             bucket_reso_steps=args.bucket_reso_steps,
                             shuffle_tags=args.shuffle_tags, nl_mode=args.nl_mode,
-                            masked_loss=args.masked_loss)
+                            masked_loss=args.masked_loss, vram_tier=args.vram_tier,
+                            alpha=args.alpha, alpha_mode=args.alpha_mode,
+                            optimizer=args.optimizer, scheduler=args.scheduler,
+                            rf_preset=args.rf_preset, max_steps=args.max_steps,
+                            save_every_n_steps=args.save_every_n_steps)
         _mark(ds, "config", _applied(args))
         return 0
 
     if cmd == "doctor":
         return _doctor(args.home, proxies=getattr(args, "proxies", False))
+
+    if cmd == "audit":
+        res = auditmod.cmd_audit(ds, weights=args.weights or None,
+                                 base_model=args.base_model or None,
+                                 export_eval_matrix=args.export_eval_matrix)
+        _mark(ds, "audit", True, **res)
+        return 0
 
     return 1
 

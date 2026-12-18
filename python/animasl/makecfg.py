@@ -75,6 +75,72 @@ def repeats_for(count: int) -> int:
     return 1
 
 
+def diff_repeats(base: int, k: int) -> int:
+    """差分族 repeats 的分段整数规则（与 families 阶段共用）。
+
+    k <= 4: max(1, round(base / sqrt(k)))
+    k > 4:  max(1, floor(2.0 * base / k))
+
+    纯 round(2*base/k) 会在 k=5/base=4 时反弹到 2（组权 2.50×）、k=6/base=8
+    时反弹到 3（组权 2.25×）。k>4 一律向下取整，把单族权重硬锁在 ≤2.0×。
+    """
+    k = int(k)
+    if k <= 0:
+        return 0
+    if k <= 4:
+        return max(1, int(round(float(base) / math.sqrt(k))))
+    return max(1, int(math.floor(2.0 * float(base) / k)))
+
+
+VRAM_TIERS = ("8g", "12g", "24g")
+
+# Rectified Flow 时间步预设：名字必须与 anima_train_network.py --help 完全一致。
+# 注意：训练器没有 timestep_sampling / sigmoid / flux_shift 这些键；写错会被静默忽略。
+RF_PRESETS = {
+    "detail": {
+        "timestep_sample_method": "logit_normal",
+        "sigmoid_scale": 1.3,
+        "discrete_flow_shift": 1.0,
+        "weighting_scheme": "none",
+    },
+    "lighting": {
+        "timestep_sample_method": "logit_normal",
+        "sigmoid_scale": 1.2,
+        "discrete_flow_shift": 2.0,
+        "weighting_scheme": "none",
+    },
+}
+
+# 这组键在 Anima 上无效或有害（SDXL/Flux 遗留）：生成器绝不允许写进 stage1.toml。
+FORBIDDEN_STAGE1_KEYS = (
+    "timestep_sampling", "noise_offset", "min_snr_gamma",
+    "debiased_estimation_loss", "flux_shift",
+    "network_reg_dims", "network_reg_lrs",
+)
+
+
+def _round_to(value: float, step: int) -> int:
+    """四舍五入到 step 的整数倍（不用 Python 的银行家舍入）。"""
+    return int(math.floor(float(value) / step + 0.5)) * int(step)
+
+
+def _round_sig(value: float, digits: int = 2) -> float:
+    """保留 digits 位有效数字（LR 用：2.0e-5 / 3.2e-5 / 4.0e-5）。"""
+    if value == 0:
+        return 0.0
+    return float(f"{float(value):.{digits}g}")
+
+
+def _protected_names(ds) -> set[str]:
+    """保护切片桶名：优先读数据集 wash_rules.json 的 protect_buckets。"""
+    try:
+        names = {str(x).strip().lower()
+                 for x in (wash.load_rules(ds).get("protect_buckets") or ())}
+    except Exception:
+        names = set()
+    return names or set(PROTECT_BUCKET_NAMES)
+
+
 def _fingerprint(p: Path) -> tuple:
     """(大小, 前 256KB 的 md5)：够用来认出硬链接/副本，又不至于把 1000 张图算一分钟。"""
     h = hashlib.md5()
@@ -219,28 +285,68 @@ def parse_repeats_spec(spec: str) -> dict[str, int]:
 
 def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
          dim: int | None = None, lr: float | None = None, epochs: int | None = None,
-         resolution: int = 1280, batch: int = 1, grad_accum: int = 1,
+         resolution: int | None = None, batch: int = 1, grad_accum: int = 0,
          repeats: dict[str, int] | None = None,
          allow_out_of_band: bool = False,
          min_bucket_reso: int = 640, max_bucket_reso: int = 0,
-         bucket_reso_steps: int = 64,
+         bucket_reso_steps: int = 0,
          shuffle_tags: bool = False, nl_mode: bool = False,
-         masked_loss: bool = False) -> dict:
+         masked_loss: bool = False, vram_tier: str = "",
+         alpha: int = 0, alpha_mode: str = "half",
+         optimizer: str = "adamw8bit",
+         scheduler: str = "constant_with_warmup",
+         rf_preset: str = "detail", max_steps: int = 0,
+         save_every_n_steps: int = 0) -> dict:
+    """v0.3 配参引擎：显存档位 / Alpha / 优化器 / RF 预设 / 步数预算一次算清。"""
     kind = kind if kind in KINDS else "style"
     k = KINDS[kind]
     total = sum(s["count"] for s in subsets)
     if total == 0:
         raise SystemExit("[makecfg] 没有找到任何图片，先跑 rename/wash")
 
+    tier = str(vram_tier or "").strip().lower()
+    if tier and tier not in VRAM_TIERS:
+        raise SystemExit(f"[makecfg] vram_tier 只能是 {('/'.join(VRAM_TIERS))}，收到 {vram_tier!r}")
+    tier = tier or "8g"
+
+    explicit_res = resolution is not None and int(resolution) > 0
+    res = int(resolution) if explicit_res else (768 if tier == "8g" else 1024)
+    batch = int(batch)
+    if batch < 1:
+        raise SystemExit("[makecfg] batch 必须 >= 1")
+
+    protect_names = _protected_names(ds)
+    main_subsets = [s for s in subsets if s["name"].lower() not in protect_names]
+    protect_subsets = [s for s in subsets if s["name"].lower() in protect_names]
+    if not main_subsets:
+        raise SystemExit("[makecfg] 只有保护桶，没有主画风图；保护切片不能单独训练")
+    n_eff = sum(int(s["count"]) for s in main_subsets)
+    n_prot = sum(int(s["count"]) for s in protect_subsets)
+
+    # 有效 batch：小集 2、中大集 4（8GB 上 batch=1 时用 grad_accum 补梯度方差）
+    ga = int(grad_accum) if grad_accum and int(grad_accum) > 0 else (2 if n_eff <= 80 else 4)
+    bs_eff = batch * ga
+
     min_bres = int(min_bucket_reso or 640)
-    max_bres = int(max_bucket_reso or resolution)
-    step_bres = int(bucket_reso_steps or 64)
+    max_bres = int(max_bucket_reso or res)
+    step_bres = int(bucket_reso_steps) if bucket_reso_steps else (32 if batch == 1 else 64)
+    if step_bres % 16 != 0:
+        raise SystemExit(f"[makecfg] bucket_reso_steps 必须是 16 的倍数（收到 {step_bres}）")
     if min_bres <= 0 or max_bres <= 0 or step_bres <= 0 or min_bres > max_bres:
         raise SystemExit(
             f"[makecfg] bucket 分辨率参数非法：min={min_bres}, max={max_bres}, steps={step_bres}"
         )
 
-    rk = dim or rank_for(kind, total)
+    rk = int(dim) if dim else rank_for(kind, total)
+    if alpha and int(alpha) > 0:
+        alpha_val = int(alpha)
+    elif kind == "style" and alpha_mode == "half":
+        alpha_val = max(1, rk // 2)
+    else:
+        alpha_val = rk
+    if alpha_val > rk:
+        raise SystemExit(f"[makecfg] alpha={alpha_val} 不能大于 dim={rk}")
+
     # per-subset repeats: differentiated weighting when several folders are used
     reps: dict[str, int] = {}
     auto_repeats_note = ""
@@ -259,9 +365,10 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
                 base = min(8, max(4, math.ceil(math.sqrt(max_k))))
             for s in subsets:
                 kv = int(diff_ks[s["name"]] or 1)
-                reps[s["name"]] = max(1, int(round(base / math.sqrt(kv))))
+                reps[s["name"]] = diff_repeats(base, kv)
             auto_repeats_note = (
-                f"diff* 差分桶按 1/√k 公式自动推算 repeats（base={base}，未启用 core 桶放大）；"
+                f"diff* 差分桶按分段公式自动推算 repeats（base={base}；k≤4 用 round(base/√k)，"
+                f"k>4 用 floor(2·base/k)），未启用 core 桶放大；"
                 f"如需精确指定请传 --repeats 或 --subdirs name:repeats"
             )
         else:
@@ -275,40 +382,115 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
             core_count = max([s["count"] for s in subsets if s["name"] == core] or [1])
             if biggest_other > core_count * reps[core]:
                 reps[core] = min(8, math.ceil(biggest_other / max(core_count, 1)))
-    # 保护切片永远只过 1 遍：它的作用是防止底模遗忘，不是学画风。
-    try:
-        protect_names = {str(x).strip().lower()
-                         for x in (wash.load_rules(ds).get("protect_buckets") or ())}
-    except Exception:
-        protect_names = set()
-    protect_names = protect_names or set(PROTECT_BUCKET_NAMES)
-    for s in subsets:
-        if s["name"].lower() in protect_names:
-            reps[s["name"]] = 1
 
-    per_epoch = sum(s["count"] * reps.get(s["name"], 1) for s in subsets) / max(batch * grad_accum, 1)
+    # 保护切片按「有效曝光占比」配平：目标 p=0.22（约 3.5:1）。
+    # 用户显式给了 protect 桶的 repeats 就尊重手动值，只算实际占比。
+    protect_repeats = 0
+    protect_manual = bool(repeats and any(
+        s["name"] in repeats for s in protect_subsets))
+    repeats_warn = ""
+    if protect_subsets:
+        w_main_pre = sum(s["count"] * reps.get(s["name"], 1) for s in main_subsets)
+        if protect_manual:
+            protect_repeats = max([int(reps.get(s["name"], 1)) for s in protect_subsets] or [1])
+        else:
+            target_p = 0.22
+            protect_repeats = max(1, int(round(
+                (target_p / (1.0 - target_p)) * w_main_pre / max(n_prot, 1))))
+            for s in protect_subsets:
+                reps[s["name"]] = protect_repeats
+        if protect_repeats > 3:
+            repeats_warn = (
+                f"保护切片 r={protect_repeats} > 3：{n_prot} 张保护图不足以支撑 22% 有效曝光，"
+                f"存在背诵保护图本身的风险；建议扩充 protect/ 到更多画师、更多景别（并保持 ≥1024px）。"
+            )
+    w_main = sum(s["count"] * reps.get(s["name"], 1) for s in main_subsets)
+    p_actual = (n_prot * protect_repeats / (w_main + n_prot * protect_repeats)
+                if protect_subsets and (w_main + n_prot * protect_repeats) > 0 else 0.0)
+
+    # 优化器 / 调度器
+    optimizer = str(optimizer or "adamw8bit").lower()
+    if optimizer not in ("adamw8bit", "came"):
+        raise SystemExit("[makecfg] optimizer 只能是 adamw8bit / came")
+    scheduler = str(scheduler or "constant_with_warmup").lower()
+    if scheduler not in ("constant_with_warmup", "cosine"):
+        raise SystemExit("[makecfg] scheduler 只能是 constant_with_warmup / cosine")
+    if alpha_mode not in ("half", "full"):
+        raise SystemExit("[makecfg] alpha_mode 只能是 half / full")
+    rf_preset = str(rf_preset or "detail").lower()
+    if rf_preset not in RF_PRESETS:
+        raise SystemExit("[makecfg] rf_preset 只能是 detail / lighting")
+
+    per_epoch = sum(s["count"] * reps.get(s["name"], 1) for s in subsets) / max(bs_eff, 1)
     exposure = sum(k["exposure"]) / 2
-    total_steps = exposure * total / max(batch * grad_accum, 1)
-    # epochs：自动推导时取偶，让 save_every_n_epochs 正好落在某个 epoch 上；显式给的值
-    # 一律照用 —— 但「为了对齐调过」必须说出来（真实使用里 3 被静默改成 4，用户以为没传进去）。
+
+    explicit_epochs = epochs is not None and int(epochs) > 0
+    explicit_max = max_steps is not None and int(max_steps) > 0
+    if explicit_epochs and explicit_max:
+        raise SystemExit("[makecfg] --epochs 与 --max-steps 不能同时传（max_train_epochs 会覆盖 max_train_steps）")
+
     ep_note = ""
-    auto_ep = epochs is None
-    ep = epochs if epochs is not None else max(2, int(round(total_steps / max(per_epoch, 1))))
-    if auto_ep and ep % 2:
-        ep_note = f"epochs 自动推导 {ep} -> {ep + 1}（取偶，让 save_every_n_epochs 对齐）"
-        ep += 1
+    if explicit_epochs:
+        # epoch 模式：显式要多少轮就写多少轮（不写 max_train_steps）。
+        ep = int(epochs)
+        total_steps = int(round(per_epoch * ep))
+        save_target = 300 if total_steps < 2000 else 500
+        save_every = max(1, min(ep, int(round(save_target / max(per_epoch, 1)))))
+        if save_every > 1 and ep % save_every:
+            aligned = max([d for d in range(1, save_every + 1) if ep % d == 0] or [1])
+            ep_note = f"save_every_n_epochs {save_every} -> {aligned}（必须整除 epochs {ep}）"
+            save_every = aligned
+        train_mode = "epoch"
+        max_train_epochs = ep
+        save_every_n_epochs = save_every
+        max_train_steps = None
+        save_steps = None
+    else:
+        # step 模式：总步数由有效独立作品数 N_eff 与 BS_eff 决定
+        if explicit_max:
+            total_steps = int(max_steps)
+        else:
+            target_epochs = max(16, min(45, int(round(280.0 / math.sqrt(max(n_eff, 1))))))
+            if n_eff <= 80:
+                s_min = 1200 if bs_eff <= 2 else 1000
+            elif n_eff <= 250:
+                s_min = 1500
+            else:
+                s_min = 2400
+            s_base = max(s_min, _round_to(target_epochs * n_eff / max(bs_eff, 1), 100))
+            total_steps = (_round_to(s_base / (1.0 - p_actual), 50)
+                           if protect_subsets and p_actual > 0 else s_base)
+        if save_every_n_steps and int(save_every_n_steps) > 0:
+            save_steps = int(save_every_n_steps)
+        else:
+            save_steps = max(200, min(500, _round_to(total_steps / 8, 50)))
+        train_mode = "steps"
+        max_train_epochs = None
+        save_every_n_epochs = None
+        max_train_steps = int(total_steps)
 
-    save_target = 300 if total_steps < 2000 else 500
-    save_every = max(1, min(ep, int(round(save_target / max(per_epoch, 1)))))
-    # 间隔必须整除 epochs：3 epoch 每 2 存一次，最后一个 checkpoint 永远不会出现。
-    # 宁可降到 1，也不要静默少存一个。
-    if save_every > 1 and ep % save_every:
-        aligned = max([d for d in range(1, save_every + 1) if ep % d == 0] or [1])
-        note2 = f"save_every_n_epochs {save_every} -> {aligned}（必须整除 epochs {ep}）"
-        ep_note = f"{ep_note}；{note2}" if ep_note else note2
-        save_every = aligned
+    # 学习率：style 走 BS_eff 阻尼幂律；显式 --lr 一律照用（并做区间校验）。
+    if lr is not None and float(lr) > 0:
+        lr_use = float(lr)
+        lr_note = "显式指定"
+    elif kind == "style":
+        base_lr = min(3e-5, 1.5e-5 * (max(bs_eff, 1) ** 0.40))
+        if n_eff <= 80 and bs_eff >= 4:
+            base_lr = min(base_lr, 2e-5)
+        if abs(alpha_val / rk - 0.5) < 1e-9:
+            base_lr *= 1.6
+        if optimizer == "came":
+            base_lr *= 0.65
+        lr_use = _round_sig(base_lr, 2)
+        lr_note = (f"style 自动：1.5e-5×BS_eff^0.40（BS_eff={bs_eff}，"
+                   f"alpha/dim={alpha_val}/{rk}，optimizer={optimizer}）")
+    else:
+        base_lr = k["lr_high"] if total >= 100 else k["lr"]
+        if optimizer == "came":
+            base_lr *= 0.65
+        lr_use = _round_sig(base_lr, 2)
+        lr_note = f"{k['name']} 默认表（optimizer={optimizer}）"
 
-    lr_use = lr or (k["lr_high"] if total >= 100 else k["lr"])
     band = k["rank_band"].get(rk)
     warn = ""
     if band:
@@ -323,21 +505,54 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
                     f"          或加 --allow-out-of-band 明确表示「我知道，照写」。")
             warn = (f"LR {lr_use:g} 超出 Rank {rk} 的建议区间 {lo:g}~{hi:g}"
                     f"（--allow-out-of-band 已放行，未改动）")
+
+    # 有效预算 U_eff：eta · (alpha/r) · S · sqrt(r·BS_eff)
+    u_eff = lr_use * (alpha_val / max(rk, 1)) * total_steps * math.sqrt(max(rk * bs_eff, 1))
+    budget_warn = ""
+    if u_eff > 0.25:
+        budget_warn = (f"U_eff={u_eff:.3f} > 0.25：灾难性遗忘红灯！"
+                       f"建议降 LR、缩总步数或增大保护切片占比。")
+    elif u_eff < 0.02:
+        budget_warn = (f"U_eff={u_eff:.3f} < 0.02：欠拟合提示。"
+                       f"建议适当提高 LR 或增加总步数。")
+
+    auto_shuffle = tier in ("12g", "24g")
+    shuffle_effective = bool(shuffle_tags or nl_mode or auto_shuffle)
+    caption_dropout = 0.05 if shuffle_effective else 0.0
+    optimizer_args = (["weight_decay=0.01", "betas=(0.9,0.99)"]
+                      if optimizer == "adamw8bit" else ["weight_decay=0.01"])
+
     return {
         "kind": kind, "kind_name": k["name"], "trigger": trigger,
         "count": total, "subsets": subsets, "repeats": reps,
-        "network_dim": rk, "network_alpha": rk, "learning_rate": lr_use,
-        "max_train_epochs": ep, "steps_per_epoch": round(per_epoch, 1),
-        "total_steps": int(per_epoch * ep), "target_exposure": exposure,
-        "resolution": resolution,
+        "network_dim": rk, "network_alpha": alpha_val, "learning_rate": lr_use,
+        "lr_note": lr_note,
+        "max_train_epochs": max_train_epochs,
+        "save_every_n_epochs": save_every_n_epochs,
+        "max_train_steps": max_train_steps,
+        "save_every_n_steps": save_steps,
+        "train_mode": train_mode,
+        "steps_per_epoch": round(per_epoch, 1),
+        "total_steps": int(total_steps), "target_exposure": exposure,
+        "resolution": res, "vram_tier": tier,
         "min_bucket_reso": min_bres,
         "max_bucket_reso": max_bres,
         "bucket_reso_steps": step_bres,
-        "batch_size": batch, "gradient_accumulation_steps": grad_accum,
-        "save_every_n_epochs": save_every, "lr_warn": warn,
+        "batch_size": batch, "gradient_accumulation_steps": ga,
+        "bs_eff": bs_eff, "n_eff": n_eff, "n_prot": n_prot,
+        "protect_repeats": protect_repeats, "p_actual": p_actual,
+        "repeats_warn": repeats_warn,
+        "lr_warn": warn,
         "epochs_note": ep_note,
         "auto_repeats_note": auto_repeats_note,
-        "shuffle_tags": bool(shuffle_tags), "nl_mode": bool(nl_mode),
+        "optimizer": optimizer, "optimizer_type": "AdamW8bit" if optimizer == "adamw8bit" else "CAME",
+        "optimizer_args": optimizer_args, "scheduler": scheduler,
+        "rf_preset": rf_preset, "rf": dict(RF_PRESETS[rf_preset]),
+        "alpha_mode": alpha_mode,
+        "u_eff": u_eff, "budget_warn": budget_warn,
+        "auto_shuffle": auto_shuffle,
+        "shuffle_tags": shuffle_effective, "nl_mode": bool(nl_mode),
+        "caption_dropout_rate": caption_dropout,
         "masked_loss": bool(masked_loss),
         "masks_loss_dir": ((Path(ds.root) / "masks_loss").as_posix()
                            if ds is not None else ""),
@@ -373,10 +588,27 @@ def _masked_loss_active(p: dict) -> bool:
 def _toml_stage1(p: dict, paths: dict, cfg_dir: Path, name: str) -> str:
     out_name = f"{name}_style_lora" if p["kind"] == "style" else f"{name}_lora"
     cache_te = "false" if (p.get("shuffle_tags") or p.get("nl_mode")) else "true"
-    return f"""# Anima LoRA stage-1 training config -- generated by animasl
+    length_line = (
+        f"max_train_steps = {p['max_train_steps']}"
+        if p.get("train_mode") == "steps"
+        else f"max_train_epochs = {p['max_train_epochs']}"
+    )
+    save_line = (
+        f"save_every_n_steps = {p['save_every_n_steps']}"
+        if p.get("train_mode") == "steps"
+        else f"save_every_n_epochs = {p['save_every_n_epochs']}"
+    )
+    length_head = (
+        f"~{p['total_steps']} steps（{p['total_steps']} 步封顶）"
+        if p.get("train_mode") == "steps"
+        else f"{p['max_train_epochs']} epochs × ~{p['steps_per_epoch']} steps/epoch ≈ {p['total_steps']} steps"
+    )
+    rf = p.get("rf") or RF_PRESETS.get(p.get("rf_preset") or "detail", RF_PRESETS["detail"])
+    opt_args = ", ".join(f'"{item}"' for item in (p.get("optimizer_args") or ["weight_decay=0.01"]))
+    text = f"""# Anima LoRA stage-1 training config -- generated by animasl
 # dataset: {name}   kind: {p['kind_name']}   images: {p['count']}
-# rank {p['network_dim']} / lr {p['learning_rate']:g} / {p['max_train_epochs']} epochs
-#   ~{p['steps_per_epoch']} steps/epoch -> ~{p['total_steps']} steps
+# rank {p['network_dim']} / alpha {p['network_alpha']} / lr {p['learning_rate']:g}
+#   {length_head}
 #   target exposure {p['target_exposure']:g} per image
 
 [model_arguments]
@@ -395,8 +627,8 @@ output_dir = "{paths['output_dir']}"
 output_name = "{out_name}"
 save_model_as = "safetensors"
 save_precision = "bf16"
-max_train_epochs = {p['max_train_epochs']}
-save_every_n_epochs = {p['save_every_n_epochs']}
+{length_line}
+{save_line}
 # 优化器/调度器状态只有几十 MB：中断后可以从 state-*.pt 真续训，不用从权重重启丢动量
 save_state = true
 logging_dir = "{cfg_dir.as_posix()}/logs"
@@ -404,10 +636,10 @@ log_with = "tensorboard"
 learning_rate = {p['learning_rate']:g}
 text_encoder_lr = 0
 llm_adapter_lr = 0
-optimizer_type = "AdamW8bit"
-optimizer_args = ["weight_decay=0.01"]
-lr_scheduler = "cosine"
-lr_warmup_steps = {min(100, max(20, p['total_steps'] // 20))}
+optimizer_type = "{p.get('optimizer_type') or 'AdamW8bit'}"
+optimizer_args = [{opt_args}]
+lr_scheduler = "{p.get('scheduler') or 'constant_with_warmup'}"
+lr_warmup_steps = {min(100, max(20, int(round(p['total_steps'] * 0.05))))}
 max_grad_norm = 1.0
 mixed_precision = "bf16"
 gradient_checkpointing = true
@@ -416,11 +648,13 @@ flash_attn = true
 max_data_loader_n_workers = 0
 persistent_data_loader_workers = false
 seed = 42
- {f"masked_loss = true" if _masked_loss_active(p) else ""}
+{f"masked_loss = true" if _masked_loss_active(p) else ""}
 
 [anima_arguments]
-timestep_sample_method = "logit_normal"
-discrete_flow_shift = 3.0
+timestep_sample_method = "{rf['timestep_sample_method']}"
+sigmoid_scale = {rf['sigmoid_scale']}
+discrete_flow_shift = {rf['discrete_flow_shift']}
+weighting_scheme = "{rf['weighting_scheme']}"
 
 [network_arguments]
 network_module = "networks.lora_anima"
@@ -428,13 +662,17 @@ network_dim = {p['network_dim']}
 network_alpha = {p['network_alpha']}
 network_train_unet_only = true
 """
+    for key in FORBIDDEN_STAGE1_KEYS:
+        if re.search(rf"(?m)^\s*{re.escape(key)}\s*=", text):
+            raise SystemExit(f"[makecfg] 内部错误：stage1.toml 生成了 Anima 无效键 {key}")
+    return text
 
 
 def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
     res = p["resolution"]
     min_bres = p.get("min_bucket_reso", 640)
     max_bres = p.get("max_bucket_reso", res)
-    step_bres = p.get("bucket_reso_steps", 64)
+    step_bres = p.get("bucket_reso_steps", 32)
     shuffled = bool(p.get("shuffle_tags") or p.get("nl_mode"))
     lines = [
         "# dataset config -- generated by animasl",
@@ -451,6 +689,7 @@ def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
     ]
     if shuffled:
         lines.append("caption_tag_dropout_rate = 0.1")
+        lines.append(f"caption_dropout_rate = {float(p.get('caption_dropout_rate') or 0.05):g}")
     if p.get("nl_mode"):
         lines.append('keep_tokens_separator = "|||"')
     lines += [
@@ -496,6 +735,12 @@ def _resume_bat(p: dict, paths: dict, cfg_dir: Path, name: str) -> str:
     ② 续训不改 --output_name，新的 checkpoint 与旧的 epoch-1 权重同名，直接盖掉。
     """
     out_name = f"{name}_style_lora" if p["kind"] == "style" else f"{name}_lora"
+    resume_length = (f"--max_train_steps {p['max_train_steps']}"
+                     if p.get("train_mode") == "steps"
+                     else f"--max_train_epochs {p['max_train_epochs']}")
+    length_note = ("--max_train_steps 是**总**步数（不是「再训几步」）"
+                   if p.get("train_mode") == "steps"
+                   else "--max_train_epochs 是**总**轮数（不是「再训几轮」）")
     return f"""@echo off
 rem generated by animasl -- 续训模板 {name}
 rem
@@ -505,7 +750,7 @@ rem      把 <state-XXXXXX.pt> 换成 output_dir 里最新的 state-*.pt
 rem   2) 只带权重（没有 state 时才用，动量会丢）：
 rem      把 --resume 那行换成 --network_weights "<某个 .safetensors>"
 rem
-rem 注意：--max_train_epochs 是**总**轮数（不是"再训几轮"）；
+rem 注意：{length_note}；
 rem       不改 --output_name 的话，新的 -000001 会把旧 checkpoint 覆盖掉，这里已经改了。
 cd /d "%~dp0"
 call "{paths['venv_activate']}"
@@ -514,7 +759,7 @@ python "{paths['trainer_py']}" --config_file "{cfg_dir.as_posix()}/{name}_lora_s
   --resume "<state-XXXXXX.pt>" ^
   --save_state ^
   --output_name "{out_name}_resume" ^
-  --max_train_epochs {p['max_train_epochs']}
+  {resume_length}
 pause
 """
 
@@ -528,17 +773,34 @@ def _rationale(p: dict, name: str, cfg_dir: Path) -> str:
     note = f"\n> ℹ️ {p['repeats_note']}\n" if p.get("repeats_note") else ""
     min_bres = p.get("min_bucket_reso", 640)
     max_bres = p.get("max_bucket_reso", p["resolution"])
-    step_bres = p.get("bucket_reso_steps", 64)
+    step_bres = p.get("bucket_reso_steps", 32)
+    if p.get("train_mode") == "steps":
+        length = (f"- 训练长度：**{p['total_steps']} steps**（步数制；"
+                  f"BS_eff={p['bs_eff']}，N_eff={p['n_eff']}；~{p['steps_per_epoch']} steps/epoch，"
+                  f"不写 max_train_epochs）")
+        save = f"- 保存间隔：每 **{p['save_every_n_steps']}** steps"
+    else:
+        length = (f"- 训练长度：**{p['max_train_epochs']} epoch** × {p['steps_per_epoch']} steps/epoch "
+                  f"≈ **{p['total_steps']} steps**（epoch 制；不写 max_train_steps）")
+        save = f"- 保存间隔：每 **{p['save_every_n_epochs']}** epoch"
+    protect_line = ""
+    if p.get("n_prot"):
+        protect_line = (f"- 保护切片：{p['n_prot']} 张 × {p['protect_repeats']} = "
+                        f"实际有效曝光占比 **{p['p_actual']:.1%}**（目标 22%）")
+    budget_line = (f"- 有效预算：**U_eff = {p['u_eff']:.4f}**"
+                   + (f"　⚠️ {p['budget_warn']}" if p.get("budget_warn") else ""))
     return f"""# {name} 训练配置说明（自动生成）
 
 - 目标类型：**{p['kind_name']}**，有效图片 **{p['count']}** 张
-- Rank / Alpha：**{p['network_dim']} / {p['network_alpha']}**（按有效图片数选）
-- 学习率：**{p['learning_rate']:g}**（AdamW8bit + cosine；已按 Rank–LR 联动表校验）
-- 训练长度：**{p['max_train_epochs']} epoch** × {p['steps_per_epoch']} steps/epoch ≈ **{p['total_steps']} steps**
-  （目标曝光 {p['target_exposure']:g} 次/图）
-- 保存间隔：每 **{p['save_every_n_epochs']}** epoch（≈{p['save_every_n_epochs'] * p['steps_per_epoch']:.0f} steps）
-- 分辨率：{p['resolution']}（bucket {min_bres}~{max_bres}，step {step_bres}，不上采样），batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}
-- 文本编码：{('shuffle_caption=true / caption_tag_dropout_rate=0.1 / TE Cache=off' + ('（NL 模式，keep_tokens_separator=|||）' if p.get('nl_mode') else '')) if (p.get('shuffle_tags') or p.get('nl_mode')) else 'shuffle_caption=false / TE Cache=on'}
+- Rank / Alpha：**{p['network_dim']} / {p['network_alpha']}**（{p.get('alpha_mode', 'half')}，按有效图片数选 dim）
+- 学习率：**{p['learning_rate']:g}**（{p.get('lr_note') or '自动'}；优化器 {p.get('optimizer') or 'adamw8bit'} + {p.get('scheduler') or 'constant_with_warmup'}）
+{length}
+{save}
+{protect_line}
+{budget_line}
+- 分辨率：{p['resolution']}（{p.get('vram_tier', '8g')} 档；bucket {min_bres}~{max_bres}，step {step_bres}，不上采样），batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}（BS_eff={p['bs_eff']}）
+- 文本编码：{('shuffle_caption=true / caption_tag_dropout_rate=0.1 / caption_dropout_rate=0.05 / TE Cache=off' + ('（NL 模式，keep_tokens_separator=|||）' if p.get('nl_mode') else '')) if (p.get('shuffle_tags') or p.get('nl_mode')) else 'shuffle_caption=false / TE Cache=on'}
+- Rectified Flow：{p.get('rf_preset', 'detail')} 预设（timestep_sample_method={ (p.get('rf') or {}).get('timestep_sample_method', 'logit_normal') } / sigmoid_scale={ (p.get('rf') or {}).get('sigmoid_scale', 1.3) } / discrete_flow_shift={ (p.get('rf') or {}).get('discrete_flow_shift', 1.0) } / weighting_scheme=none）
 - 损失遮罩：{'masked_loss=true（masks_loss/，255=正常 loss / 0=屏蔽文字）' if _masked_loss_active(p) else '未启用（默认全图计算 loss）'}
 - 触发词：{p['trigger'] or '（未设置——记得在 caption 里置首）'}
 
@@ -754,21 +1016,41 @@ def _preflight(ds, p: dict, cfg_dir: Path, name: str, stage1_text: str,
 
     min_bres = p.get("min_bucket_reso", 640)
     max_bres = p.get("max_bucket_reso", p["resolution"])
-    step_bres = p.get("bucket_reso_steps", 64)
+    step_bres = p.get("bucket_reso_steps", 32)
+    if p.get("train_mode") == "steps":
+        train_line = (f"steps     {p['total_steps']}（步数制；N_eff={p['n_eff']} / "
+                      f"BS_eff={p['bs_eff']}；~{p['steps_per_epoch']} steps/epoch；"
+                      f"不写 max_train_epochs）")
+        save_line = f"保存      save_every_n_steps = {p['save_every_n_steps']}"
+    else:
+        train_line = (f"epochs    {p['max_train_epochs']}（epoch 制；"
+                      f"~{p['steps_per_epoch']} steps/epoch，共 ~{p['total_steps']} steps）"
+                      + (f"  ⚠️ {p['epochs_note']}" if p.get("epochs_note") else ""))
+        save_line = f"保存      save_every_n_epochs = {p['save_every_n_epochs']}"
     lines += ["",
               f"rank      {p['network_dim']} / alpha {p['network_alpha']}"
-              f"（由图片数 {p['count']} + kind 决定）",
-              f"LR        {p['learning_rate']:g}"
+              f"（{p.get('alpha_mode', 'half')}；由图片数 {p['count']} + kind 决定）",
+              f"LR        {p['learning_rate']:g}（{p.get('lr_note') or '自动'}）"
               + (f"  ⚠️ {p['lr_warn']}" if p["lr_warn"] else "（在 Rank 建议区间内）"),
-              f"epochs    {p['max_train_epochs']}（目标曝光 {p['target_exposure']:g}/图）"
-              f" -> ~{p['steps_per_epoch']} steps/epoch，共 ~{p['total_steps']} steps"
-              + (f"  ⚠️ {p['epochs_note']}" if p.get("epochs_note") else ""),
-              f"保存      save_every_n_epochs = {p['save_every_n_epochs']}",
-              f"分辨率    {p['resolution']}（bucket {min_bres}~{max_bres} step {step_bres}）  batch {p['batch_size']}"
-              f" × grad-accum {p['gradient_accumulation_steps']}"]
+              train_line,
+              save_line,
+              f"优化器    {p.get('optimizer_type') or 'AdamW8bit'}（{p.get('optimizer') or 'adamw8bit'}） / "
+              f"调度器 {p.get('scheduler') or 'constant_with_warmup'} / "
+              f"RF 预设 {p.get('rf_preset', 'detail')}",
+              f"分辨率    {p['resolution']}（{p.get('vram_tier', '8g')} 档；bucket {min_bres}~{max_bres} "
+              f"step {step_bres}）  batch {p['batch_size']} × grad-accum {p['gradient_accumulation_steps']}"
+              f" = BS_eff {p['bs_eff']}"]
+    if p.get("n_prot"):
+        lines.append(f"保护       {p['n_prot']} 张 × {p['protect_repeats']}；"
+                     f"实际有效曝光占比 {p['p_actual']:.1%}（目标 22%）")
+        if p.get("repeats_warn"):
+            lines.append(f"          ⚠️ {p['repeats_warn']}")
+    lines.append(f"预算      U_eff = {p['u_eff']:.4f}"
+                 + (f"  ⚠️ {p['budget_warn']}" if p.get("budget_warn") else "（0.02~0.25 安全区）"))
     if p.get("shuffle_tags") or p.get("nl_mode"):
         mode = "tags+NL (`|||` 分隔)" if p.get("nl_mode") else "纯标签"
-        lines.append(f"洗牌      shuffle_caption=true / caption_tag_dropout_rate=0.1 / TE cache=off"
+        lines.append(f"洗牌      shuffle_caption=true / caption_tag_dropout_rate=0.1 / "
+                     f"caption_dropout_rate={float(p.get('caption_dropout_rate') or 0.05):g} / TE cache=off"
                      f"（{mode}模式）")
     else:
         lines.append("洗牌      shuffle_caption=false / TE cache=on")
@@ -866,16 +1148,21 @@ def _families_repeats(ds, subsets: list[dict]):
 def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "style",
                 subdirs: list[str] | None = None, dim: int | None = None,
                 lr: float | None = None, epochs: int | None = None,
-                resolution: int = 1280, batch: int = 1, grad_accum: int = 1,
+                resolution: int | None = None, batch: int = 1, grad_accum: int = 0,
                 repeats: dict[str, int] | None = None, apply: bool = False,
                 dataset_dir: str | None = None, force: bool = False,
                 dedup_mode: str = "fingerprint", phash_distance: int = 4,
                 allow_out_of_band: bool = False,
                 keep_backups: int | None = None,
                 min_bucket_reso: int = 640, max_bucket_reso: int = 0,
-                bucket_reso_steps: int = 64,
+                bucket_reso_steps: int = 0,
                 shuffle_tags: bool = False, nl_mode: bool = False,
-                masked_loss: bool = False) -> dict:
+                masked_loss: bool = False, vram_tier: str = "",
+                alpha: int = 0, alpha_mode: str = "half",
+                optimizer: str = "adamw8bit",
+                scheduler: str = "constant_with_warmup",
+                rf_preset: str = "detail", max_steps: int = 0,
+                save_every_n_steps: int = 0) -> dict:
     name = name or ds.name
     cfg = ds.cfg
     base = Path(dataset_dir) if dataset_dir else ds.root
@@ -899,12 +1186,16 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
         elif fam_msg:
             repeats_warn = fam_msg
 
+    tier = vram_tier or str((cfg.get("makecfg") or {}).get("vram_tier") or "8g")
     p = plan(ds, subsets, kind=kind, trigger=trigger, dim=dim, lr=lr, epochs=epochs,
              resolution=resolution, batch=batch, grad_accum=grad_accum, repeats=repeats,
              allow_out_of_band=allow_out_of_band,
              min_bucket_reso=min_bucket_reso, max_bucket_reso=max_bucket_reso,
              bucket_reso_steps=bucket_reso_steps,
-             shuffle_tags=shuffle_tags, nl_mode=nl_mode, masked_loss=masked_loss)
+             shuffle_tags=shuffle_tags, nl_mode=nl_mode, masked_loss=masked_loss,
+             vram_tier=tier, alpha=alpha, alpha_mode=alpha_mode,
+             optimizer=optimizer, scheduler=scheduler, rf_preset=rf_preset,
+             max_steps=max_steps, save_every_n_steps=save_every_n_steps)
     masks_dir = ds.root / "masks_loss"
     mask_count = 0
     try:
@@ -922,7 +1213,7 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
     if not repeats_note and p.get("auto_repeats_note"):
         repeats_note = p["auto_repeats_note"]
     p["repeats_note"] = repeats_note
-    p["repeats_warn"] = repeats_warn
+    p["repeats_warn"] = "；".join(x for x in (repeats_warn, p.get("repeats_warn") or "") if x)
 
     models = Path(cfg.models_dir)
     paths = {
@@ -956,18 +1247,26 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
     preflight = _preflight(ds, p, cfg_dir, name, stage1, dataset_toml,
                            old_stage1, old_dataset)
 
+    length_label = (f"{p['max_train_steps']} steps（步数制）"
+                    if p.get("train_mode") == "steps"
+                    else f"{p['max_train_epochs']} epoch ≈ {p['total_steps']} steps（epoch 制）")
     print(f"[makecfg] {name}  {p['kind_name']}  {p['count']} 张  "
-          f"rank {p['network_dim']}  lr {p['learning_rate']:g}  "
-          f"{p['max_train_epochs']} epoch ≈ {p['total_steps']} steps")
+          f"rank {p['network_dim']}/alpha {p['network_alpha']}  lr {p['learning_rate']:g}  "
+          f"{length_label}  {p.get('vram_tier', '8g')} 档/{p['resolution']}px")
+    print(f"    BS_eff {p['bs_eff']}（batch {p['batch_size']} × accum {p['gradient_accumulation_steps']}）  "
+          f"U_eff {p['u_eff']:.4f}  RF {p.get('rf_preset')}")
+    if p.get("budget_warn"):
+        print(f"    ⚠️ {p['budget_warn']}")
     if p.get("shuffle_tags") or p.get("nl_mode"):
         print(f"    {'NL 混合' if p.get('nl_mode') else '标签洗牌'}模式："
-              f"shuffle_caption=true / caption_tag_dropout_rate=0.1 / TE cache=off")
+              f"shuffle_caption=true / caption_tag_dropout_rate=0.1 / "
+              f"caption_dropout_rate={p.get('caption_dropout_rate', 0.05):g} / TE cache=off")
     if p.get("epochs_note"):
         print(f"    ⚠️ {p['epochs_note']}")
     for s in p["subsets"]:
         print(f"    {s['name']:<12} {s['count']:>5} 张 × {p['repeats'].get(s['name'], 1)}")
-    if repeats_warn:
-        print(f"    ⚠️ {repeats_warn}")
+    if p.get("repeats_warn"):
+        print(f"    ⚠️ {p['repeats_warn']}")
     if repeats_note:
         print(f"    ℹ️ {repeats_note}")
     if p["lr_warn"]:

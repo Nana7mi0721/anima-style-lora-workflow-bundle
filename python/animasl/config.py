@@ -152,6 +152,11 @@ DEFAULTS: dict[str, Any] = {
         "phash_distance": 4,
         "ssim_threshold": 0.995,
     },
+    # makecfg v0.3：显存档位（8g/12g/24g）决定默认分辨率、TE Cache 与动态洗牌。
+    # 8g 匹配本机 RTX 5060 8GB：默认 768px、TE Cache 开启；12g/24g 默认 1024px + 洗牌。
+    "makecfg": {
+        "vram_tier": "8g",
+    },
     "wash": {
         "min_tags": 20,
         "max_tags": 45,

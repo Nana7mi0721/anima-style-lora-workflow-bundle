@@ -4,7 +4,7 @@
   * 声明家族：yande 的 parent 树 / pawchive 的单个帖子 / 没有元数据的孤儿
   * 跨源视觉合并：两个声明家族里各有一张「同一幅画」，corr >= 0.85 应合成一族
   * 同图去重：同族内同一幅画的 PNG / JPEG 两种编码，保留体积最大的那份
-  * 按族建桶：diff<k>，repeats = round(base/sqrt(k))
+  * 按族建桶：diff<k>，k≤4 用 round(base/sqrt(k))、k>4 用 floor(2*base/k)
   * dry-run 不动文件、报告照写；apply 之后文件真的换目录、.txt 跟着走
   * rebuild=False 时图集合没变就复用上一次的划分
 
@@ -276,8 +276,8 @@ def main() -> int:
         check(res["images_after"] == 6, f"images_after == 6（{res['images_after']}）")
         check(res["buckets"] == {"diff5": 1, "diff1": 1},
               f"桶 == diff5 x1 / diff1 x1（{res['buckets']}）")
-        check(res["repeats"] == {"diff5": 3, "diff1": 6},
-              f"repeats：round(6/sqrt(5))=3、k=1 时 6（{res['repeats']}）")
+        check(res["repeats"] == {"diff5": 2, "diff1": 6},
+              f"repeats：k>4 用 floor(2*6/5)=2、k=1 时 6（{res['repeats']}）")
         check(names(ds.images_dir) == before, "dry-run 没动 images/ 里的任何文件")
         check(not any(p.name.startswith("diff") for p in ds.root.iterdir()
                       if p.is_dir()), "dry-run 没建 diff<k> 桶")
@@ -304,8 +304,8 @@ def main() -> int:
               f"合并依据记下两个声明源（{fam['declared']}）")
         check(fam["merged_pairs"] >= 1 and fam["merged_by"],
               f"families.json 记了跨源合并证据 {fam['merged_pairs']} 对")
-        check(fam["bucket"] == "diff5" and fam["repeats"] == 3,
-              f"合并族 -> diff5 repeats 3（{fam['bucket']}/{fam['repeats']}）")
+        check(fam["bucket"] == "diff5" and fam["repeats"] == 2,
+              f"合并族 -> diff5 repeats 2（{fam['bucket']}/{fam['repeats']}）")
         dup = [m for m in fam["members"] if m["role"] == "dup"]
         check(len(dup) == 1 and dup[0]["path"] == "images/b2.jpg" and dup[0]["of"] == "b1.png",
               f"落选的是 b2.jpg（保留了体积更大的 b1.png）：{dup}")
