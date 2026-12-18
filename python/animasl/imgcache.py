@@ -261,8 +261,9 @@ class ImageCache:
                     if key is None:
                         continue
                     values = values or {}
+                    phash = values.get("phash")
+                    self._conn.execute("SAVEPOINT image_cache_row")
                     try:
-                        phash = values.get("phash")
                         if phash is not None:
                             _encode_phash(phash)
                         self._conn.execute(
@@ -304,10 +305,13 @@ class ImageCache:
                                 """,
                                 (key[0], key[1], key[2], values["sig256"]),
                             )
-                        rows += 1
                     except (TypeError, ValueError, sqlite3.Error):
                         # 一条脏数据不能拖垮整批；事务继续写下一条。
+                        self._conn.execute("ROLLBACK TO image_cache_row")
+                        self._conn.execute("RELEASE image_cache_row")
                         continue
+                    self._conn.execute("RELEASE image_cache_row")
+                    rows += 1
             return rows
         except Exception:
             return 0

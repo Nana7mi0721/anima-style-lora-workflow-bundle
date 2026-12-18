@@ -345,6 +345,27 @@ check(
   JSON.stringify(hygWrite && hygWrite.payload),
 )
 
+console.log('[client-smoke] 代理候选直连空项')
+view = lite.render(entry.component)
+const proxyRow = findRow(view, 'proxy_candidates')
+const proxyInput = collect(proxyRow, (item) => item.type === 'textarea')[0]
+check(
+  'proxy_candidates 首项直连空串能原样回显',
+  proxyInput?.props?.value === '\nhttp://127.0.0.1:7897',
+  JSON.stringify(proxyInput && proxyInput.props.value),
+)
+proxyInput.props.onInput({ target: { value: 'http://127.0.0.1:7897\n' } })
+view = lite.render(entry.component)
+const proxySave = collect(view, (item) => item.type === 'button' && String(item.props.className).includes('asl-save'))[0]
+await proxySave.props.onClick()
+const proxyWrite = calls.filter((call) => call.method === 'write').pop()
+check(
+  '尾部空行作为直连候选保留下发',
+  JSON.stringify(proxyWrite?.payload?.set?.proxy_candidates)
+    === JSON.stringify(['http://127.0.0.1:7897', '']),
+  JSON.stringify(proxyWrite && proxyWrite.payload),
+)
+
 console.log('')
 if (failures.length === 0) {
   console.log('[client-smoke] ALL OK')

@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
+from . import atomic
+
 try:
     import requests
     from requests.adapters import HTTPAdapter
@@ -476,7 +478,12 @@ def _curl_args(s: Any, timeout: int, url: str = "", referer: str = "") -> list[s
     if referer:
         args += ["-H", f"Referer: {referer}"]
     for key in ("Referer", "Accept"):
+        if key == "Referer" and referer:
+            continue
         val = headers.get(key) if hasattr(headers, "get") else None
+        if val is None and hasattr(headers, "items"):
+            val = next((v for k, v in headers.items()
+                        if str(k).lower() == key.lower()), None)
         if val:
             args += ["-H", f"{key}: {val}"]
     return args
@@ -698,12 +705,8 @@ def download_with_referer(s: requests.Session, url: str, dest: Path,
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-    tmp.replace(path)
+    payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    atomic.atomic_write_text(path, payload, newline="\n")
 
 
 def read_jsonl(path: Path) -> list[dict]:

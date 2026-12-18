@@ -154,14 +154,20 @@ check(alive && alive.running === true && typeof alive.cancel === 'function',
 // cancelOnAbort:false：轮询被中止只停止等待，不杀后台进程
 const detachedLike = start(runtime, [worker, 'long'], { python: process.execPath, timeoutMs: 60000 })
 await sleep(300)
+const snapshotStarted = Date.now()
+const snapshot = await collect(runtime, detachedLike, { waitMs: 0, tail: 5 })
+check(snapshot.running === true && Date.now() - snapshotStarted < 1000,
+  'waitMs:0 立即返回运行中快照，不再额外阻塞 5 秒')
 const controller = new AbortController()
 const poll = collect(runtime, detachedLike, {
-  waitMs: 1, tail: 5, signal: controller.signal, cancelOnAbort: false,
+  waitMs: 5000, tail: 5, signal: controller.signal, cancelOnAbort: false,
 })
+const abortStarted = Date.now()
 setTimeout(() => controller.abort(), 100)
 const pollResult = await poll
-check(pollResult.running === true && isPidAlive(detachedLike.pid),
-  'cancelOnAbort:false 中止轮询不杀后台进程')
+check(pollResult.running === true && isPidAlive(detachedLike.pid)
+  && Date.now() - abortStarted < 1000,
+  'cancelOnAbort:false 中止立即结束等待且不杀后台进程')
 detachedLike.cancel?.()
 await detachedLike.done
 

@@ -86,6 +86,50 @@ check("API key 走 --config stdin（不进 argv）", "-u" not in rich
       and "ReisenCCB:kqMy6Qu94T2MRfQZGnmHYFQr" in rich_cfg)
 check("自定义 curl UA 生效", "User-Agent: animasl-test/1" in rich)
 check("Referer 透传", "Referer: https://danbooru.donmai.us/" in rich)
+override_referer = "https://www.pixiv.net/"
+overridden = net._curl_args(
+    rich_session, 60, "https://i.pximg.net/x.jpg", referer=override_referer)
+referer_headers = [value for value in overridden
+                   if isinstance(value, str) and value.lower().startswith("referer:")]
+check("显式 Referer 覆盖 session，不会发出重复头",
+      referer_headers == [f"Referer: {override_referer}"], str(referer_headers))
+
+from animasl import atomic as atomic_mod  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    raw = Path(tmp) / "raw_posts.jsonl"
+    real_replace = atomic_mod.os.replace
+    attempts = []
+
+    def flaky_replace(src, dst):
+        attempts.append((src, dst))
+        if len(attempts) == 1:
+            raise PermissionError("synthetic Windows lock")
+        return real_replace(src, dst)
+
+    atomic_mod.os.replace = flaky_replace
+    try:
+        net.write_jsonl(raw, [{"filename": "0001.png"}])
+    finally:
+        atomic_mod.os.replace = real_replace
+    check(raw.is_file() and len(attempts) == 2
+          and raw.read_text(encoding="utf-8").strip() == '{"filename": "0001.png"}',
+          "write_jsonl 复用原子写：PermissionError 重试后成功")
+    check(not list(Path(tmp).glob("*.tmp")), "write_jsonl 成功后无 .tmp 残留")
+
+    def always_locked(src, dst):
+        raise PermissionError("synthetic persistent lock")
+
+    atomic_mod.os.replace = always_locked
+    failed = False
+    try:
+        net.write_jsonl(raw, [{"filename": "0002.png"}])
+    except PermissionError:
+        failed = True
+    finally:
+        atomic_mod.os.replace = real_replace
+    check(failed and not list(Path(tmp).glob("*.tmp")),
+          "write_jsonl 持续失败时清理 .tmp，不污染目录")
 
 print("[net-offline] cookie 域隔离（一个文件放多站）")
 COOKIES = "\n".join(

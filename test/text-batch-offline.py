@@ -32,6 +32,7 @@ from PIL import Image  # noqa: E402
 
 from animasl import config as configmod  # noqa: E402
 from animasl import manifest as manifestmod  # noqa: E402
+from animasl import state as pstate  # noqa: E402
 from animasl import text as textmod  # noqa: E402
 
 errors: list[str] = []
@@ -258,6 +259,9 @@ check(report_mask["full.png"]["decision"] == "drop",
       f"--inpaint-only 全屏掩膜判 drop（{report_mask['full.png']['decision']}）")
 
 # WO-21：text-rollback 恢复原图后同步把 text_report.csv 的 patched 清零
+st_rollback = pstate.load(ds)
+st_rollback.record("patch.png", patched=True)
+st_rollback.save()
 rollback, _ = run(textmod.cmd_text_rollback, ds, apply=True)
 report_after = {row["file"]: row for row in
                 csv.DictReader((ds.pipe_dir / "text_report.csv").open(encoding="utf-8"))}
@@ -265,6 +269,8 @@ check(rollback.get("restored") == 1 and md5(ds.images_dir / "patch.png") == befo
       "text-rollback 恢复原图")
 check(report_after["patch.png"]["patched"] == "0",
       f"text-rollback 把 patched 置 0（实际 {report_after['patch.png']['patched']}）")
+check(pstate.load(ds).get("patch.png").get("patched") is False,
+      "text-rollback 同步把 per_image.json 的 patched 置回 False")
 
 if KEEP:
     print(f"  现场保留在 {home}")

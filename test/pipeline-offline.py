@@ -677,6 +677,25 @@ _db3 = _dicts.load(_cache_cfg)
 check(_db3.posts("new_tag") == 7 and _db3.posts("qipao") == 130,
       "源 tags.json mtime 变化后自动重建缓存")
 _dicts._CACHE.clear()
+
+_orig_dicts_load = _cli3.dicts.load
+_rebuild_calls = []
+
+
+def _capture_dicts_load(cfg, rebuild=False, names=None):
+    _rebuild_calls.append((bool(rebuild), names))
+    return None
+
+
+_cli3.dicts.load = _capture_dicts_load
+try:
+    _rebuild_rc = _cli3.main([
+        "--home", str(_cache_root / "status-home"), "status", "--rebuild",
+    ])
+finally:
+    _cli3.dicts.load = _orig_dicts_load
+check(_rebuild_rc == 0 and _rebuild_calls == [(True, None)],
+      f"status --rebuild 无 dataset 也会重建词典缓存（{_rebuild_calls}）")
 shutil.rmtree(_cache_root, ignore_errors=True)
 
 # --- 复盘回归：A1 workSet / A2 epochs / A3 配置差异 / F 续训 ----------------

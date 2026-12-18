@@ -114,6 +114,26 @@ def test_tagger_metadata() -> None:
           and _tagger._unwrap_logits(("tuple-logits",)) == "tuple-logits",
           "PixAI 模型输出兼容 ModelOutput / dict / tuple")
 
+    import numpy as np
+    from PIL import Image
+
+    class _OnnxInput:
+        type = "tensor(float16)"
+
+    class _OnnxSession:
+        def get_inputs(self):
+            return [_OnnxInput()]
+
+    check(_tagger._onnx_input_dtype(_OnnxSession(), np) is np.float16,
+          "ONNX 输入 dtype 按 session 声明选择 FP16")
+    camie = object.__new__(_tagger.CamieBackend)
+    camie.np = np
+    camie.input_dtype = np.float16
+    camie.img_size = 32
+    pixels = camie._preprocess(Image.new("RGB", (32, 32), (120, 80, 40)))
+    check(pixels.dtype == np.float16 and pixels.shape == (1, 3, 32, 32),
+          f"Camie 预处理按模型 dtype 投喂（{pixels.dtype}/{pixels.shape}）")
+
 
 def main() -> int:
     test_tagger_metadata()

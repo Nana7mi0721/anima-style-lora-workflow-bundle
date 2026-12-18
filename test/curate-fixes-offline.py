@@ -335,8 +335,26 @@ with imgcache.ImageCache(cache_ds) as cache:
     check(cache.get(cached_png)["md5"] == "cafebabe", "改 mtime 后重新写入可命中")
 
     # size 变化 -> 键变化 -> miss
+    stale_key = cache._stat_key(cached_png)
     cached_png.write_bytes(cached_png.read_bytes() + b"x")
     check(cache.get(cached_png) is None, "size 变化后自动失效")
+    cache._conn.execute(
+        """
+        CREATE TRIGGER reject_boom BEFORE INSERT ON image_features
+        WHEN NEW.md5 = 'boom'
+        BEGIN SELECT RAISE(ABORT, 'reject boom'); END
+        """
+    )
+    try:
+        written = cache.set_many([(cached_png, {"md5": "boom"})])
+        stale_row = cache._conn.execute(
+            "SELECT md5 FROM image_features WHERE rel_path=? AND size=? AND mtime_ns=?",
+            stale_key,
+        ).fetchone()
+    finally:
+        cache._conn.execute("DROP TRIGGER reject_boom")
+    check(written == 0 and stale_row and stale_row[0] == "cafebabe",
+          "set_many 单条写入失败只回滚该条，不丢失已被 DELETE 的旧缓存")
 
 other_ds = cfg.dataset("cacheother")
 other_ds.ensure_dirs()

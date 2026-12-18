@@ -315,7 +315,10 @@ class LamaInpainter:
         nh, nw = max(self.pad_to, int(round(h * scale))), max(self.pad_to, int(round(w * scale)))
         small_img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
         interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_NEAREST
-        small_mask = cv2.resize(mask.astype(np.uint8), (nw, nh), interpolation=interp) > 0
+        # INTER_AREA works on 0..255 coverage, not a boolean 0/1 mask: rounding a
+        # 1-2 px stroke at 4x downscale otherwise turns the whole stroke to zero.
+        small_mask = cv2.resize(mask.astype(np.uint8) * 255, (nw, nh),
+                                interpolation=interp) > 0
         pred = self._forward_crop(small_img, small_mask)
         return cv2.resize(pred, (w, h), interpolation=cv2.INTER_LANCZOS4)
 

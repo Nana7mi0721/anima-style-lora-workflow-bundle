@@ -1,7 +1,8 @@
-"""离线回归：LaMa autocast 兜底不能吞掉 OOM（P1）。
+"""离线回归：LaMa OOM 降级与下采样掩膜。
 
 `_forward_crop()` 遇到 OOM 必须原样抛给 `inpaint()`，否则外层无法
 `empty_cache()` 并降级到 tiled 模式，反而会以 fp32 再撞一次 OOM。
+降采样时二值掩膜必须按 0..255 覆盖率缩放，避免细笔画被整数舍入清零。
 
     python test/inpaint-oom-offline.py
 
@@ -24,6 +25,11 @@ except Exception:
 import numpy as np  # noqa: E402
 
 import inpaint  # noqa: E402
+
+try:
+    import cv2  # noqa: E402
+except Exception:
+    cv2 = None
 
 errors: list[str] = []
 passed = 0
@@ -106,6 +112,26 @@ check(tiled_mode == "tiled+downscale" and tiled_stats["downscaled_passes"] == 1,
       f"tiled 单 crop OOM -> tiled+downscale（{tiled_mode}/{tiled_stats}）")
 check(downscale_calls == [512], f"降级目标 max_run=max(512, 512//2)（{downscale_calls}）")
 check(tiled_out.shape == image.shape, "降级后仍返回原尺寸结果")
+
+captured_masks = []
+if cv2 is None:
+    print("  skip  当前解释器没有 cv2，跳过低分辨率掩膜回归")
+else:
+    down_obj = make_inpainter(None)
+
+    def _capture_downscaled(small_img, small_mask):
+        captured_masks.append(np.array(small_mask, dtype=bool, copy=True))
+        return np.zeros_like(small_img)
+
+    down_obj._forward_crop = _capture_downscaled
+    thin_mask = np.zeros((16, 16), dtype=bool)
+    thin_mask[7, 7] = True
+    down_out = down_obj._forward_downscaled(
+        np.zeros((16, 16, 3), dtype=np.uint8), thin_mask, max_run=4)
+    check(captured_masks and captured_masks[0].shape == (8, 8)
+          and bool(captured_masks[0].any()),
+          "4x 降采样仍保留单像素细笔画掩膜（不按 0/1 INTER_AREA 舍入清零）")
+    check(down_out.shape == (16, 16, 3), "下采样结果仍还原到原 crop 尺寸")
 
 print("")
 if errors:

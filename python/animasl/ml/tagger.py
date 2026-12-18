@@ -374,6 +374,12 @@ def _onnx_providers(device: str = "") -> list[str]:
     return providers
 
 
+def _onnx_input_dtype(session, np_module):
+    """Honor the ONNX graph's declared input dtype (FP16 exports included)."""
+    input_type = str(session.get_inputs()[0].type or "").lower()
+    return np_module.float16 if "float16" in input_type else np_module.float32
+
+
 def _find_file(root: Path, patterns: list[str]) -> Path | None:
     for pattern in patterns:
         hits = sorted(root.glob(pattern))
@@ -409,6 +415,8 @@ class CamieBackend:
         _log(f"[model] loading Camie v2 ONNX {self.onnx_path.name} "
              f"(device={device}, providers={providers})")
         self.session = ort.InferenceSession(str(self.onnx_path), providers=providers)
+        self.input_dtype = _onnx_input_dtype(self.session, np)
+        _log(f"[model] ONNX input dtype = {self.input_dtype.__name__}")
 
     def _preprocess(self, image: Image.Image):
         np = self.np
@@ -420,7 +428,7 @@ class CamieBackend:
         std = np.asarray([0.229, 0.224, 0.225], dtype="float32")
         arr = (arr - mean) / std
         arr = np.transpose(arr, (2, 0, 1))[None, ...]
-        return arr.astype("float32")
+        return arr.astype(self.input_dtype)
 
     def tag(self, image: Image.Image, thresholds: dict) -> dict:
         np = self.np
@@ -479,8 +487,7 @@ class PixaiOnnxBackend:
         _log(f"[model] loading PixAI ONNX {self.onnx_path.name} "
              f"(device={device}, providers={providers})")
         self.session = ort.InferenceSession(str(self.onnx_path), providers=providers)
-        input_type = str(self.session.get_inputs()[0].type or "").lower()
-        self.input_dtype = np.float16 if "float16" in input_type else np.float32
+        self.input_dtype = _onnx_input_dtype(self.session, np)
         _log(f"[model] ONNX input dtype = {self.input_dtype.__name__}")
 
     def _preprocess(self, image: Image.Image):

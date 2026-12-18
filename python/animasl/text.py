@@ -281,6 +281,11 @@ def cmd_text_rollback(ds, names: str = "", apply: bool = False, work_set=None) -
                     changed += 1
             if changed:
                 write_csv(report, report_rows)
+        st = pstate.load(ds)
+        for _bak, target in todo:
+            st.record(target.name, patched=False,
+                      history={"what": "text-rollback", "patched": False})
+        st.save()
         mf = manifest.load(ds)
         mf.invalidate_from("wash")
         mf.save()

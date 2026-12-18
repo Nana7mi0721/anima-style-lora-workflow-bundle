@@ -774,7 +774,10 @@ def main(argv: list[str] | None = None) -> int:
         return _config_report(getattr(args, "home", None), bool(getattr(args, "json", False)))
 
     if cmd == "status" and not getattr(args, "dataset", None):
-        return _list_datasets(cfgmod.Config.load(home=getattr(args, "home", None)))
+        cfg = cfgmod.Config.load(home=getattr(args, "home", None))
+        if getattr(args, "rebuild", False):
+            dicts.load(cfg, rebuild=True)
+        return _list_datasets(cfg)
 
     if cmd == "status":
         cfg = cfgmod.Config.load(home=getattr(args, "home", None))
