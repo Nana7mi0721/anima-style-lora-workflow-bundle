@@ -153,9 +153,9 @@ def main() -> int:
             "        rec = {'id': str(item['id']), 'status': 'oom', 'error': 'CUDA out of memory'}\n"
             "    else:\n"
             "        rec = {'id': str(item['id']), 'status': 'ok', 'seconds': 0.01, 'categories': {\n"
-            "            'general': {'1girl': 0.95, 'long_hair': 0.80},\n"
+            "            'general': {'1girl': 0.95, 'long_hair': 0.80, '>_<': 0.75},\n"
             "            'character': {'some_character': 0.70},\n"
-            "            'style': {'anime_coloring': 0.91},\n"
+            "            'Style': {'anime_coloring': 0.91},\n"
             "            'copyright': {'some_series': 0.60},\n"
             "            'meta': {'highres': 0.55},\n"
             "            'rating': {'rating:e': 0.93},\n"
@@ -180,6 +180,8 @@ def main() -> int:
               f"style 数据集不泄漏 style/copyright/meta 标签（实际 {caption!r}）")
         check("rating:" not in caption and "rating " not in caption,
               f"rating 以裸值写入 caption（实际 {caption!r}）")
+        check(">_<" in caption,
+              f"符号标签的下划线保持原样（实际 {caption!r}）")
 
         with open(ds.pipe_dir / "autotag_report.csv", encoding="utf-8", newline="") as fh:
             report = {row["file"]: row for row in csv.DictReader(fh)}

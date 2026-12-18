@@ -235,6 +235,102 @@ def main() -> int:
     c = parser.parse_args(["makecfg", "--dataset", "d", "--masked-loss"])
     check(c.masked_loss is True, "makecfg --masked-loss")
 
+    print("\n[4.5] WO-21 配参热修")
+    p_clo = makecfg.plan(None, [{"name": "images", "count": 80, "path": Path(".")}],
+                         kind="clothing")
+    check(p_clo["learning_rate"] >= 5e-5,
+          f"clothing <100 自动 LR 不因旧下界 8e-5 崩溃（{p_clo['learning_rate']:g}）")
+    p_came = makecfg.plan(None, [{"name": "images", "count": 20, "path": Path(".")}],
+                          kind="style", optimizer="came", alpha_mode="full")
+    check("自动推算值" in p_came["lr_warn"],
+          f"style <30 + came + full 自动 LR 只告警不退出（{p_came['lr_warn']}）")
+    try:
+        makecfg.plan(None, [{"name": "images", "count": 30, "path": Path(".")}],
+                     kind="style", lr=2e-4, dim=16, alpha=16)
+        explicit_raised = False
+    except SystemExit:
+        explicit_raised = True
+    check(explicit_raised, "显式 --lr 越界仍然 SystemExit 拦下")
+
+    tmp2 = Path(tempfile.mkdtemp(prefix="anima-v1-maskmulti-"))
+    complete = tmp2 / "complete"
+    partial = tmp2 / "partial"
+    complete.mkdir()
+    partial.mkdir()
+    (complete / "0001.png").write_bytes(b"png")
+    (partial / "0002.png").write_bytes(b"png")
+    (partial / "0003.png").write_bytes(b"png")
+    masks2 = tmp2 / "masks_loss"
+    masks2.mkdir()
+    (masks2 / "0001.png").write_bytes(b"png")
+    (masks2 / "0002.png").write_bytes(b"png")
+    p_multi = makecfg.plan(
+        None,
+        [{"name": "complete", "count": 1, "path": complete},
+         {"name": "partial", "count": 2, "path": partial}],
+        kind="style", masked_loss=True,
+    )
+    p_multi["masks_loss_dir"] = masks2.as_posix()
+    stage1_multi = makecfg._toml_stage1(p_multi, paths, Path("cfg"), "demo")
+    dataset_multi = makecfg._toml_dataset(p_multi, Path("E:/x"), "demo")
+    check("masked_loss = true" not in stage1_multi
+          and "conditioning_data_dir" not in dataset_multi,
+          "任一桶缺掩膜时全局关闭 masked_loss 与 conditioning（即使另一桶完整）")
+    import shutil as _shutil
+    _shutil.rmtree(tmp2, ignore_errors=True)
+
+    print("\n[4.6 WO-24 配参与结构边界]")
+    tmp3 = Path(tempfile.mkdtemp(prefix="anima-v1-wo24-"))
+    base3 = tmp3 / "dataset"
+    for name in ("images", "thumbs", "masks", "orig_text"):
+        (base3 / name).mkdir(parents=True)
+    (base3 / "images" / "0001.png").write_bytes(b"png")
+    (base3 / "images" / "folder.png").mkdir()
+    (base3 / "thumbs" / "thumb.png").write_bytes(b"png")
+    _subs24 = makecfg.collect_subsets(None, None, base3, dedup_mode="none")
+    check([s["name"] for s in _subs24] == ["images"] and _subs24[0]["count"] == 1,
+          f"collect_subsets 排除 thumbs/masks/orig_text 且只数文件（{_subs24}）")
+
+    class _PipeOnly:
+        pipe_dir = tmp3 / "_pipeline"
+
+    _PipeOnly.pipe_dir.mkdir()
+    (_PipeOnly.pipe_dir / "families.json").write_text(
+        json.dumps({"repeats": {"diff1": 3, "diff2": 2}}), encoding="utf-8")
+    _fam_reps, _fam_msg = makecfg._families_repeats(
+        _PipeOnly,
+        [{"name": "diff1", "count": 20, "path": Path(".")},
+         {"name": "diff2", "count": 40, "path": Path(".")},
+         {"name": "protect", "count": 10, "path": Path(".")}])
+    check(_fam_reps == {"diff1": 3, "diff2": 2} and "不符" not in _fam_msg,
+          f"_families_repeats 先排除 protect 再对键集（{_fam_reps} / {_fam_msg}）")
+
+    p_rank24 = makecfg.plan(
+        None,
+        [{"name": "images", "count": 20, "path": Path(".")},
+         {"name": "protect", "count": 200, "path": Path(".")}],
+        kind="style")
+    check(p_rank24["network_dim"] == 16,
+          f"rank_for 用主画风 n_eff 而非含保护桶的总数（rank={p_rank24['network_dim']}）")
+
+    p_short24 = makecfg.plan(
+        None, [{"name": "images", "count": 30, "path": Path(".")}],
+        kind="style", max_steps=10)
+    _stage_short24 = makecfg._toml_stage1(p_short24, paths, Path("cfg"), "demo")
+    check("lr_warmup_steps = 10" in _stage_short24,
+          "lr_warmup_steps 不超过 total_steps")
+
+    _paths24 = dict(paths)
+    _paths24["venv_activate"] = "E:/LoRA_Train/trainer/venv/Scripts/Activate.bat"
+    _bat_win24 = makecfg._bat(p8, _paths24, Path("cfg"), "demo")
+    check(r'E:\LoRA_Train\trainer\venv\Scripts\Activate.bat' in _bat_win24,
+          ".bat 的 venv_activate 使用 Windows 反斜杠")
+
+    _rat24 = makecfg._rationale(p8, "demo", Path("cfg"))
+    check("anima_wash" not in _rat24 and "anima_stage(stage:\"wash\"" in _rat24,
+          "rationale.md 不再引用不存在的 anima_wash")
+    _shutil.rmtree(tmp3, ignore_errors=True)
+
     print(f"\n[anima-v1-offline] {ok} 项通过，{fail} 项失败")
     return 0 if fail == 0 else 1
 

@@ -31,6 +31,7 @@ sys.path.insert(0, str(BUNDLE / "python"))
 from PIL import Image  # noqa: E402
 
 from animasl import config as configmod  # noqa: E402
+from animasl import manifest as manifestmod  # noqa: E402
 from animasl import text as textmod  # noqa: E402
 
 errors: list[str] = []
@@ -67,6 +68,7 @@ home = Path(tempfile.mkdtemp(prefix="animasl-textbatch-"))
 cfg = configmod.Config.load(home=str(home))
 ds = cfg.dataset("batch")
 ds.ensure_dirs()
+manifestmod.Manifest(ds.manifest_file).create(ds.name, trigger="@t").save()
 for name in ("keep", "clean", "small", "patch", "drop"):
     png(ds.images_dir / f"{name}.png")
 before_patch = md5(ds.images_dir / "patch.png")
@@ -93,11 +95,17 @@ items = json.loads(Path(a.batch_manifest).read_text(encoding="utf-8"))
 Path(args_calls).open("a", encoding="utf-8").write("detect\n")
 for item in items:
     stem = Path(item["image"]).stem
+    if stem == "detectbad":
+        print(json.dumps({"id": item["id"], "image": item["image"],
+                          "error": "synthetic detect failure"}), flush=True)
+        continue
     out_dir = Path(item.get("out_dir") or a.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     mask = out_dir / f"{stem}.mask.png"
     if stem != "clean":
         Image.new("L", (64, 48), 255 if stem in ("patch", "small", "drop") else 0).save(mask)
+    if stem == "badmask":
+        mask.write_bytes(b"not a png")
     if a.save_overlay:
         Image.new("RGB", (64, 48), (90, 30, 30)).save(out_dir / f"{stem}.overlay.png")
     is_verify = "verify" in out_dir.name
@@ -196,6 +204,20 @@ check(clean_loss.getpixel((0, 0)) == 255 and clean_loss.size == (64, 48),
 check(patch_loss.getpixel((0, 0)) == 0,
       "文字掩膜导出为 0（屏蔽文字区域 loss）")
 
+png(ds.images_dir / "detectbad.png")
+png(ds.images_dir / "badmask.png")
+calls.write_text("", encoding="utf-8")
+ret4, _out4 = run(textmod.cmd_text, ds, apply=True, export_loss_masks=True)
+check(ret4.get("failed") == 2
+      and not (ds.root / "masks_loss" / "detectbad.png").exists()
+      and not (ds.root / "masks_loss" / "badmask.png").exists(),
+      f"导出跳过 detect-failed，单图异常计 failed 后继续（{ret4}）")
+with open(ds.pipe_dir / "text_report.csv", encoding="utf-8", newline="") as fh:
+    _loss_rows = {r["file"]: r for r in csv.DictReader(fh)}
+check("detect-failed:" in _loss_rows["detectbad.png"].get("notes", "")
+      and "loss-mask-failed:" in _loss_rows["badmask.png"].get("notes", ""),
+      "导出失败原因分别保留在 text_report.csv")
+
 # 大数据集回归：stdout 的 JSONL 结果不能被日志限长逻辑裁掉
 big = home / "big_ml.py"
 big.write_text(
@@ -209,6 +231,40 @@ big_manifest.write_text("[]", encoding="utf-8")
 big_results, big_error = textmod._run_batch(sys.executable, big, big_manifest, [])
 check(len(big_results) == 500 and not big_error,
       f"500 张的 JSONL 结果全部保留（实际 {len(big_results)} 条，error={big_error!r}）")
+
+# WO-21：--inpaint-only 必须按已有掩膜的真实像素占比决定 keep/patch/drop
+ds2 = cfg.dataset("inpaintonly")
+ds2.ensure_dirs()
+for name in ("empty", "mid", "full"):
+    png(ds2.images_dir / f"{name}.png")
+mask_dir = ds2.pipe_dir / "masks"
+mask_dir.mkdir(parents=True, exist_ok=True)
+Image.new("L", (64, 48), 0).save(mask_dir / "empty.mask.png")
+mid_mask = Image.new("L", (64, 48), 0)
+for y in range(10):
+    for x in range(64):
+        mid_mask.putpixel((x, y), 255)
+mid_mask.save(mask_dir / "mid.mask.png")
+Image.new("L", (64, 48), 255).save(mask_dir / "full.mask.png")
+ret_mask, _ = run(textmod.cmd_text, ds2, apply=False, inpaint_only=True)
+report_mask = {row["file"]: row for row in
+               csv.DictReader((ds2.pipe_dir / "text_report.csv").open(encoding="utf-8"))}
+check(report_mask["empty.png"]["decision"] == "keep"
+      and "mask-empty" in report_mask["empty.png"]["notes"],
+      f"--inpaint-only 空掩膜判 keep（{report_mask['empty.png']['decision']}/{report_mask['empty.png']['notes']}）")
+check(report_mask["mid.png"]["decision"] == "patch",
+      f"--inpaint-only 20% 掩膜判 patch（{report_mask['mid.png']['decision']}）")
+check(report_mask["full.png"]["decision"] == "drop",
+      f"--inpaint-only 全屏掩膜判 drop（{report_mask['full.png']['decision']}）")
+
+# WO-21：text-rollback 恢复原图后同步把 text_report.csv 的 patched 清零
+rollback, _ = run(textmod.cmd_text_rollback, ds, apply=True)
+report_after = {row["file"]: row for row in
+                csv.DictReader((ds.pipe_dir / "text_report.csv").open(encoding="utf-8"))}
+check(rollback.get("restored") == 1 and md5(ds.images_dir / "patch.png") == before_patch,
+      "text-rollback 恢复原图")
+check(report_after["patch.png"]["patched"] == "0",
+      f"text-rollback 把 patched 置 0（实际 {report_after['patch.png']['patched']}）")
 
 if KEEP:
     print(f"  现场保留在 {home}")

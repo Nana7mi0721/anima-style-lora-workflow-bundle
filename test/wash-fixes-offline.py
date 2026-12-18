@@ -207,6 +207,84 @@ run_quiet(wash_mod.cmd_wash, ds, apply=True)
 check("multicolored hair" in caption_of("0004"),
       "放行之后 wash 也保留 multicolored hair")
 
+# --- 4.4 WO-24：清洗/回填的优先级、精确触发词与预算阈值 --------------------
+
+_rules24 = json.loads(json.dumps(wash_mod.load_rules(ds)))
+check("No one knows why" in wash_mod.filter_prose("No one knows why", _rules24, None),
+      "多词自然语言整句不调用 is_negative，不被 no 前缀误杀")
+
+_priority_rules = json.loads(json.dumps(_rules24))
+_priority_rules.setdefault("category_keep", []).append("best quality")
+_residue = wash_mod.audit_caption("best quality", _priority_rules, None)
+check(any(x.startswith("banned-residue") for x in _residue),
+      f"drop_exact 优先于 category_keep（{_residue}）")
+
+_downgraded = wash_mod.wash_tags(
+    ["silver hair"], _rules24, None, manual_removed={"white hair"})
+check("white hair" not in _downgraded,
+      "manual_removed 在别名/颜色降级后再次拦截")
+
+_shared = wash_mod._provenance_prefer(
+    ["black hair", "blue hair"], {"black hair": "AC", "blue hair": "C"}, "C", [])
+check(_shared == ["black hair", "blue hair"],
+      f"A/C 共有标签标 AC 后不会被 prefer=C 误删（{_shared}）")
+
+_budget_rules = json.loads(json.dumps(_rules24))
+_budget_rules["max_caption_tokens"] = 100
+_budget_rules["token_warn_ratio"] = 0.8
+_budget_rules["token_warn_tokens"] = 999
+_budget_issues = wash_mod.validate(
+    "1girl", _budget_rules, 1, token_counter=lambda _text: (85, "tokenizer"))
+check("token-near(85/100)" in _budget_issues,
+      f"token 告警统一由 max_caption_tokens × token_warn_ratio 计算（{_budget_issues}）")
+
+_symbol_issues = wash_mod.validate(">_<", _budget_rules, 1)
+check("underscore-form" not in _symbol_issues,
+      f"符号标签 >_< 豁免 underscore-form（{_symbol_issues}）")
+
+_st_refresh = state_mod.load(ds)
+_st_refresh.note_manual_removed("0004.png", ["hat"])
+_st_refresh.save()
+run_quiet(wash_mod.cmd_wash, ds, apply=True, refresh_source=True)
+check("hat" not in state_mod.load(ds).manual_removed("0004.png"),
+      "refresh-source --apply 清掉旧的人工删除黑名单")
+
+put("0006", "@wt, @wt2, 1girl")
+run_quiet(wash_mod.cmd_verify, ds, trigger="wt")
+with open(verify_csv, encoding="utf-8", newline="") as fh:
+    _verify24 = {r["file"]: r for r in csv.DictReader(fh)}
+check("trigger-not-first" not in _verify24["0004.png"]["errors"],
+      "verify 的裸 trigger=wt 会归一成 @wt 再比首 token")
+check("trigger-twice" not in _verify24["0006.png"]["errors"],
+      "@wt2 不会被当作 @wt 的第二次出现（精确 token 比对）")
+
+# --- 4.5 WO-21：text_report 的 patched 字段是唯一去水印依据 -----------------
+report = ds.pipe_dir / "text_report.csv"
+with open(report, "w", encoding="utf-8", newline="") as fh:
+    writer = csv.writer(fh)
+    writer.writerow(["file", "decision", "patched"])
+    writer.writerow(["done.png", "patch", "1"])
+    writer.writerow(["planned.png", "patch", "0"])
+    writer.writerow(["old.png", "patch", ""])
+patched = wash_mod._patched_images(ds, {})
+check("done.png" in patched and "planned.png" not in patched and "old.png" not in patched,
+      f"只有 patched=1 才视为已去水印（实际 {sorted(patched)}）")
+
+# --- 4.6 WO-23：多桶同名图片不再互相覆盖 ------------------------------------
+protect_dir = ds.root / "protect"
+protect_dir.mkdir(parents=True, exist_ok=True)
+shutil.copy2(ds.images_dir / "0001.png", protect_dir / "0001.png")
+(protect_dir / "0001.txt").write_text("1girl, solo, no trigger", encoding="utf-8", newline="\n")
+health = state_mod.caption_health(ds, trigger="@wt", min_tags=0, protect_buckets=["protect"])
+check("protect" in health["buckets"] and health["buckets"]["protect"]["images"] == 1,
+      "caption_health 按 (bucket, stem) 同时统计两桶同名图")
+check("0001.txt" not in health["trigger_not_first"],
+      "protect 桶同名图缺触发词不被误报")
+snap_multi = state_mod.snapshot_captions(ds, label="multi-bucket", names=["0001"])
+snap_files = sorted(p.name for p in snap_multi.glob("*.txt")) if snap_multi else []
+check(snap_files == ["images__0001.txt", "protect__0001.txt"],
+      f"多桶同名 caption 快照不互相覆盖（{snap_files}）")
+
 # --- 5. WO-13：Qwen3 tokenizer 分支与估算回退 -------------------------------
 
 class _FakeQwenTokenizer:

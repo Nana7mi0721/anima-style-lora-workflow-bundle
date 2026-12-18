@@ -61,7 +61,7 @@ anima_stage(stage:"fetch", dataset:"X", source:"yandere", tags:"<画师tag>", li
   - **Fanbox 帖 attachments 多为单张 PNG、没有 `.zip` 附件**——切勿对 Fanbox 强制传 `archiveMode:"zip"`，否则每帖都会报「没有 ZIP 附件」直接空跑！默认 `archiveMode:"auto"` 或显式 `archiveMode:"http"` 即可。
   - **不要把 Fanbox `post_id` 当成单一差分家族**：一个 Fanbox 帖常含多幅不同画作，`families` 阶段已对 `service=="fanbox"` 自动按 `corr>=0.40` 做族内二次子聚类拆分（其余源可用 `splitCorr:0.40`）。
   - 缩略图 `https://img.pawchive.pw/thumbnail/data{path}` **别下**（分辨率不够）。
-- **pawchive 天然无 booru 标签**：开工前即告知用户，该源 `enrich` 命中率通常只有 0~8%，默认走自动打标器（Anima Tagger）+ 视觉复核，不要反复重跑 `enrich`。
+- **pawchive 天然无 booru 标签**：开工前即告知用户，该源 `enrich` 命中率通常只有 0~8%，默认走原生 `autotag`（如 PixAI Tagger v1.0）+ 视觉复核，不要反复重跑 `enrich`。
 - 主域若要 `cf_clearance`，用 `cookies:"<cookies.txt>"` 传 Netscape 格式 cookie（该站与 UA 绑定，工具会统一用固定 UA）。
 - 跳过 `.psd` / 视频；老 Patreon 帖若附带 `.zip` 且 CDN 失败时，`auto` 会自动回退到 ZIP + HTTP Range 局部读。
 - creator_id 怎么找：站内搜索画师名 → URL 里 `/patreon/user/<id>` 或 `/fanbox/user/<id>`。也可以先 `web_search` 拿名字再让用户确认。

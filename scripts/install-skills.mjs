@@ -11,7 +11,7 @@
  */
 import { cp, lstat, mkdir, readFile, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, parse, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -54,12 +54,20 @@ async function isLink(path) {
 /** 只允许清理明显在 DSH home / 显式目标下的路径，拒绝删到盘根或用户 home。 */
 function assertSafeTarget() {
   const normalized = target.replace(/[\\/]+$/, '')
-  const root = resolve(target, '..')
-  if (!normalized || normalized === resolve(root) || normalized === resolve(homedir())) {
+  // path.parse(target).root 在 Windows 大小写不敏感；不能用 resolve(target, '..')
+  // （那是父目录，盘符根反而拦不住）。
+  const root = parse(target).root.replace(/[\\/]+$/, '')
+  if (!normalized || normalized.toLowerCase() === root.toLowerCase()
+      || normalized.toLowerCase() === resolve(homedir()).toLowerCase()) {
     fail(`拒绝操作不安全的目录：${target}`)
     return false
   }
   return true
+}
+
+/** Windows junction 的 readlink 会带 \\?\ 前缀，比较前统一剥掉。 */
+function cleanLinkTarget(value) {
+  return String(value || '').replace(/^\\\\\?\\/, '')
 }
 
 const installed = await readInstalled()
@@ -97,7 +105,7 @@ else {
     }
     if (installed.mode === 'symlink' || (await isLink(target))) {
       const current = await readlink(target).catch(() => '')
-      if (resolve(current) === SOURCE) {
+      if (resolve(cleanLinkTarget(current)) === resolve(SOURCE)) {
         console.log(`[install-skills] 已是最新链接：${target} -> ${SOURCE}`)
         process.exit(0)
       }

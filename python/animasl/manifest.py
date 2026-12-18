@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .atomic import atomic_write_text, backup_broken
+
 STAGES = [
     "init",
     "fetch",
@@ -51,7 +53,13 @@ class Manifest:
         self.path = path
         self.data: dict[str, Any] = {}
         if path.exists():
-            self.data = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.data = data if isinstance(data, dict) else {}
+            except Exception:
+                # 坏 manifest 不能把后续所有命令都钉死：留 .broken 证据，从空开始。
+                backup_broken(path)
+                self.data = {}
 
     # -- lifecycle ------------------------------------------------------
     def create(self, name: str, **kw: Any) -> "Manifest":
@@ -73,8 +81,7 @@ class Manifest:
 
     def save(self) -> None:
         self.data["updated"] = _now()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
 
     # -- stage bookkeeping ---------------------------------------------
     def set_stage(self, stage: str, status: str, force: bool = False, **info: Any) -> None:

@@ -13,6 +13,7 @@ import os
 import subprocess
 import threading
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -219,6 +220,7 @@ def probe(cfg, probe_url: str, params: dict | None = None, timeout: int = 15) ->
             _PROBE_CACHE["proxy"] = cached
         return cached
     winner = ""
+    found = False
     for cand in cands:
         proxies = {"http": cand, "https": cand} if cand else None
         s = requests.Session()
@@ -231,9 +233,13 @@ def probe(cfg, probe_url: str, params: dict | None = None, timeout: int = 15) ->
                       timeout=timeout, proxies=proxies)
             if r.status_code < 500:
                 winner = cand
+                found = True
                 break
         except Exception:
             continue
+    if not found:
+        # 全部候选都 5xx/连不上：不要把"失败"缓存成直连，下一次还要重新探测。
+        return winner
     proxy_cache_set(cfg, host, winner)
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE[cache_key] = winner
@@ -436,22 +442,20 @@ def curl_status(proxy: str, url: str, timeout: float = 8.0) -> int:
         return 0
 
 
-def _curl_args(s: Any, timeout: int, url: str = "") -> list[str]:
-    args = [CURL_BIN, "-sS", "-L", "--max-time", str(int(timeout)), "--retry", "2"]
+def _curl_quote(value: str) -> str:
+    """Quote one value for a curl config file (`--config -`)."""
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _curl_config(s: Any, url: str = "") -> str:
+    """Secrets (proxy / credentials / cookies) go through stdin, not argv."""
+    lines: list[str] = []
     proxy = getattr(s, "_animasl_proxy", "") or ""
     if proxy:
-        args += ["-x", proxy]
+        lines.append(f"proxy = {_curl_quote(proxy)}")
     auth = getattr(s, "auth", None)
     if auth and len(auth) == 2 and auth[0]:
-        args += ["-u", f"{auth[0]}:{auth[1]}"]
-    headers = getattr(s, "headers", None) or {}
-    ua = getattr(s, "_animasl_curl_ua", "") or CURL_UA
-    args += ["-H", f"User-Agent: {ua}"]
-    for key in ("Referer", "Accept"):
-        val = headers.get(key) if hasattr(headers, "get") else None
-        if val:
-            args += ["-H", f"{key}: {val}"]
-    # 只转发与该主机匹配的 cookie，避免把一个站的登录态发给另一个站
+        lines.append(f"user = {_curl_quote(f'{auth[0]}:{auth[1]}')}")
     jar = getattr(s, "cookies", None)
     host = (urlparse(url).hostname or "") if url else ""
     if jar is not None and len(jar) > 0 and host:
@@ -459,36 +463,82 @@ def _curl_args(s: Any, timeout: int, url: str = "") -> list[str]:
                  if not c.domain or host == (c.domain or "").lstrip(".")
                  or host.endswith("." + (c.domain or "").lstrip("."))]
         if pairs:
-            args += ["-b", "; ".join(pairs)]
+            lines.append(f"cookie = {_curl_quote('; '.join(pairs))}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _curl_args(s: Any, timeout: int, url: str = "", referer: str = "") -> list[str]:
+    args = [CURL_BIN, "-sS", "-L", "--max-time", str(int(timeout)), "--retry", "2",
+            "--globoff", "--config", "-"]
+    headers = getattr(s, "headers", None) or {}
+    ua = getattr(s, "_animasl_curl_ua", "") or CURL_UA
+    args += ["-H", f"User-Agent: {ua}"]
+    if referer:
+        args += ["-H", f"Referer: {referer}"]
+    for key in ("Referer", "Accept"):
+        val = headers.get(key) if hasattr(headers, "get") else None
+        if val:
+            args += ["-H", f"{key}: {val}"]
     return args
 
 
 def curl_get_json(s: Any, url: str, params: dict | None = None, timeout: int = 60) -> Any:
     full = url + ("?" + urlencode(params) if params else "")
     acquire_session(s, full)
-    args = _curl_args(s, timeout, full) + ["-H", "Accept: application/json", full]
-    r = subprocess.run(args, capture_output=True, timeout=timeout + 60)
+    args = _curl_args(s, timeout, full) + [
+        "-H", "Accept: application/json", "-w", "\n%{http_code}", "--", full,
+    ]
+    r = subprocess.run(args, input=_curl_config(s, full).encode("utf-8"),
+                       capture_output=True, timeout=timeout + 60)
     if r.returncode != 0:
         raise RuntimeError(f"curl exit {r.returncode}: {r.stderr[:200]!r}")
-    return json.loads(r.stdout.decode("utf-8", "replace"))
+    text = r.stdout.decode("utf-8", "replace").rstrip("\r\n")
+    lines = text.splitlines()
+    code = lines[-1].strip() if lines else ""
+    body = "\n".join(lines[:-1])
+    if not code.isdigit() or not code.startswith("2"):
+        raise RuntimeError(f"curl HTTP {code or '?'}: {body[:200]!r}")
+    return json.loads(body)
 
 
-def curl_download(s: Any, url: str, dest: Path, timeout: int = 300) -> tuple[bool, int]:
+def curl_download(s: Any, url: str, dest: Path, timeout: int = 300,
+                  referer: str = "") -> tuple[bool, int]:
     """curl 下载到 dest（失败即删掉半成品）。"""
     dest.parent.mkdir(parents=True, exist_ok=True)
     acquire_session(s, url)
-    args = _curl_args(s, timeout, url) + ["-o", str(dest), "-w", "%{http_code}", url]
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    args = _curl_args(s, timeout, url, referer=referer) + [
+        "-o", str(tmp), "-w", "\n%{http_code}", "--", url,
+    ]
     try:
-        r = subprocess.run(args, capture_output=True, timeout=timeout + 60)
+        r = subprocess.run(args, input=_curl_config(s, url).encode("utf-8"),
+                           capture_output=True, timeout=timeout + 60)
     except Exception:
-        dest.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
         return False, 0
     code = (r.stdout or b"").decode("utf-8", "replace").strip().splitlines()
     code = code[-1] if code else ""
-    if r.returncode == 0 and code.startswith("2") and dest.exists() and dest.stat().st_size > 0:
+    if r.returncode == 0 and code.startswith("2") and tmp.exists() and tmp.stat().st_size > 0:
+        tmp.replace(dest)
         return True, dest.stat().st_size
-    dest.unlink(missing_ok=True)
+    tmp.unlink(missing_ok=True)
     return False, 0
+
+
+def retry_after_seconds(value: Any, default: float = 5.0) -> float:
+    """Parse `Retry-After` (seconds or HTTP-date) and clamp to [1, 120]."""
+    if value is None or str(value).strip() == "":
+        return default
+    text = str(value).strip()
+    try:
+        seconds = float(text)
+    except (TypeError, ValueError):
+        try:
+            when = parsedate_to_datetime(text)
+            seconds = when.timestamp() - time.time()
+        except Exception:
+            return default
+    return max(1.0, min(120.0, seconds))
 
 
 def get_json(s: requests.Session, url: str, params: dict | None = None,
@@ -499,7 +549,7 @@ def get_json(s: requests.Session, url: str, params: dict | None = None,
             acquire_session(s, url)
             r = s.get(url, params=params, timeout=timeout)
             if r.status_code == 429:
-                wait = int(r.headers.get("Retry-After", "5") or 5)
+                wait = retry_after_seconds(r.headers.get("Retry-After"))
                 time.sleep(wait)
                 continue
             if looks_like_challenge(r.status_code, r.text) and curl_available():
@@ -542,6 +592,8 @@ def load_cookies(path: str | Path) -> dict[str, str]:
     if not p.exists():
         raise SystemExit(f"[animasl] cookies file not found: {p}")
     for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
@@ -563,6 +615,8 @@ def load_cookie_jar(path: str | Path) -> "requests.cookies.RequestsCookieJar":
         raise SystemExit(f"[animasl] cookies file not found: {p}")
     for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
         if not line or line.startswith("#"):
             continue
         parts = line.split("\t")
@@ -598,7 +652,7 @@ def download(s: requests.Session, url: str, dest: Path, retries: int = 4,
             with s.get(url, stream=True, timeout=180, headers=hdrs) as r:
                 # Cloudflare 挑战 → 交给 curl（cdn.donmai.us 实测 403 vs curl 200）
                 if r.status_code in (403, 503) and curl_available() and looks_like_challenge(r.status_code, r.text):
-                    ok, size = curl_download(s, url, dest)
+                    ok, size = curl_download(s, url, dest, referer=referer)
                     if ok:
                         return True, size
                 r.raise_for_status()
@@ -645,9 +699,11 @@ def download_with_referer(s: requests.Session, url: str, dest: Path,
 
 def write_jsonl(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tmp.replace(path)
 
 
 def read_jsonl(path: Path) -> list[dict]:

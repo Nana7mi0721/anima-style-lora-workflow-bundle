@@ -313,7 +313,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "自动关闭 TE Cache")
     sp.add_argument("--keep-backups", type=int, default=-1,
                     help="训练配置的 .bak 保留代数（默认取 hygiene.makecfg_backups，出厂 1；0 = 不留）")
-    sp.add_argument("--dedup-mode", default="fingerprint",
+    sp.add_argument("--dedup-mode", default=None,
                     choices=["fingerprint", "content", "none"],
                     help="跨桶去重方式：fingerprint=(大小,前256KB md5)，认硬链接但对"
                          "「同一张图不同编码」无效；content=感知哈希，认得出不同编码；none=不跨桶去重")
@@ -339,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _list_datasets(cfg: cfgmod.Config) -> int:
-    root = Path(cfg.home) / "datasets"
+    root = cfg.datasets_dir
     if not root.exists():
         print(f"[status] 没有数据集目录：{root}")
         return 0
@@ -465,7 +465,10 @@ def _dataset_facts(ds) -> dict:
     }
 
 
-def _status(ds, as_json: bool = False) -> int:
+def _status(ds, as_json: bool = False, rebuild: bool = False) -> int:
+    if rebuild:
+        # `status --rebuild` 重建词典 SQLite 缓存（tags.json 改了但签名没变时的手动出口）。
+        dicts.load(ds.cfg, rebuild=True)
     if as_json:
         print(json.dumps(_dataset_facts(ds), ensure_ascii=False))
         return 0
@@ -688,6 +691,9 @@ def _dict_check(cfg, tags: str, limit: int = 0, ds=None) -> int:
     else:
         print(f"  ✓ 全部存在，没有幻觉标签。")
     return 0
+
+
+def _walk_leaves(node: dict, prefix: str = "") -> list[tuple[str, object]]:
     """Flatten a config tree into (dotted key, leaf value) rows."""
     rows: list[tuple[str, object]] = []
     for key, value in (node or {}).items():
@@ -773,11 +779,15 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "status":
         cfg = cfgmod.Config.load(home=getattr(args, "home", None))
         # 只读：状态命令不能顺手 mkdir 数据集目录（DSH 的 anima_status 会频繁调它）。
-        return _status(cfg.dataset(args.dataset), bool(getattr(args, "json", False)))
+        return _status(cfg.dataset(args.dataset), bool(getattr(args, "json", False)),
+                       rebuild=bool(getattr(args, "rebuild", False)))
 
     if cmd == "dict-check" and getattr(args, "tags", ""):
         cfg = cfgmod.Config.load(home=getattr(args, "home", None))
         return _dict_check(cfg, args.tags, getattr(args, "limit", 0), None)
+    if cmd == "dict-check" and not getattr(args, "dataset", None):
+        cfg = cfgmod.Config.load(home=getattr(args, "home", None))
+        return _dict_check(cfg, "", getattr(args, "limit", 0), None)
 
     if cmd == "synonyms":
         cfg = cfgmod.Config.load(home=getattr(args, "home", None))
@@ -786,7 +796,9 @@ def main(argv: list[str] | None = None) -> int:
                                   limit=int(getattr(args, "limit", 0) or 0))
 
     ds = _ds(args)
-    ds.ensure_dirs()
+    # 只读命令（conflicts / dict-check）不创建空目录；其余阶段需要 _pipeline 等落点。
+    if cmd not in ("conflicts", "dict-check"):
+        ds.ensure_dirs()
 
     if cmd == "conflicts":
         m = manifest.ensure(ds)
@@ -1056,7 +1068,9 @@ def main(argv: list[str] | None = None) -> int:
                             batch=args.batch, grad_accum=args.grad_accum,
                             repeats=repeats or None, apply=args.apply,
                             dataset_dir=args.dataset_dir or None, force=args.force,
-                            dedup_mode=args.dedup_mode, phash_distance=args.phash_distance,
+                            dedup_mode=(args.dedup_mode or str(
+                                ((ds.cfg.get("dedup") or {}).get("mode") or "fingerprint"))),
+                            phash_distance=args.phash_distance,
                             allow_out_of_band=args.allow_out_of_band,
                             keep_backups=None if args.keep_backups < 0 else args.keep_backups,
                             min_bucket_reso=args.min_bucket_reso,
@@ -1070,9 +1084,6 @@ def main(argv: list[str] | None = None) -> int:
                             save_every_n_steps=args.save_every_n_steps)
         _mark(ds, "config", _applied(args))
         return 0
-
-    if cmd == "doctor":
-        return _doctor(args.home, proxies=getattr(args, "proxies", False))
 
     if cmd == "audit":
         res = auditmod.cmd_audit(ds, weights=args.weights or None,

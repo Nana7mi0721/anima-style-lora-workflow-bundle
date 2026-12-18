@@ -31,7 +31,7 @@ ANIMA_BLOCKS = 28
 ANIMA_LINEARS = 280
 
 BLOCK_RX = re.compile(r"blocks_(\d+)_")
-STEP_RX = re.compile(r"(\d+)")
+STEP_RX = re.compile(r"(?:[-_](?:step|epoch)?|-)(\d+)$")
 
 REPORT_FIELDS = [
     "checkpoint", "step", "verdict", "blocks", "linears", "global_norm",
@@ -171,7 +171,7 @@ def _layer_info(tensors: dict) -> tuple[dict, list[str], list[str], list[str]]:
             p = (singular ** 2) / total_energy
             p = p[p > 0]
             reff = float(np.exp(-np.sum(p * np.log(p))))
-            e1 = float(singular[0] / max(float(np.sum(singular)), 1e-12))
+            e1 = float((singular[0] ** 2) / max(total_energy, 1e-12))
             cum = np.cumsum(singular ** 2) / total_energy
             k99 = int(np.searchsorted(cum, 0.99) + 1)
             k99_ratio = float(k99 / rank)
@@ -227,6 +227,8 @@ def _scan_checkpoint(path: Path, base_tensors: dict | None = None) -> dict:
                 if info["modulation"] and info["rank"] > 4]
     warnings: list[str] = []
     fails: list[str] = []
+    if not layers:
+        fails.append("NO_VALID_LORA_LAYERS")
     if nan_keys:
         fails.append(f"NAN_INF: {', '.join(nan_keys[:4])}")
     if orig_mod:
@@ -320,11 +322,11 @@ def _scan_checkpoint(path: Path, base_tensors: dict | None = None) -> dict:
 
 
 def _step_of(path: Path) -> int | None:
-    groups = STEP_RX.findall(path.stem)
-    if not groups:
+    match = STEP_RX.search(path.stem)
+    if not match:
         return None
     try:
-        return int(groups[-1])
+        return int(match.group(1))
     except ValueError:
         return None
 
@@ -395,17 +397,19 @@ def _eval_item(item_id: str, block: str, name: str, prompt: str, *, cfg: float,
     }
 
 
-def build_eval_matrix(dataset: str, trigger: str = "") -> dict:
+def build_eval_matrix(dataset: str, trigger: str = "", kind: str = "style") -> dict:
     """Build the 14-item A/B/C/D matrix; never inject untrained score_9."""
     t = (trigger or "").strip()
     prefix = f"{t}, " if t else ""
     nl_prefix = f"{t}. " if t else ""
-    lora_name = f"{dataset}_style_lora"
+    kind = str(kind or "style").strip().lower()
+    lora_name = f"{dataset}_style_lora" if kind == "style" else f"{dataset}_lora"
+    lora_role = "style" if kind == "style" else kind
     tag_prompt = f"{prefix}1girl, solo, upper body, looking at viewer, detailed background"
     nl_prompt = (f"{nl_prefix}A girl standing in a cold-toned wide-angle city street at dusk, "
                  "soft rim light, cinematic composition")
     two_prompt = f"{prefix}2girls, full body, wide shot, standing, outdoors, detailed background"
-    style_lo = [{"name": lora_name, "weight": 1.0, "role": "style"}]
+    style_lo = [{"name": lora_name, "weight": 1.0, "role": lora_role}]
 
     items = [
         _eval_item("A1", "A", "纯 Tag 风格召回", tag_prompt, cfg=4.0,
@@ -429,11 +433,11 @@ def build_eval_matrix(dataset: str, trigger: str = "") -> dict:
                    sampler="er_sde", loras=list(style_lo)),
         _eval_item("C1", "C", "画风 0.75 + 角色 LoRA 0.80 叠层",
                    tag_prompt, cfg=4.0, sampler="er_sde",
-                   loras=[{"name": lora_name, "weight": 0.75, "role": "style"},
+                   loras=[{"name": lora_name, "weight": 0.75, "role": lora_role},
                           {"name": "<character_lora>", "weight": 0.80, "role": "character"}]),
         _eval_item("C2", "C", "画风 0.90 + 角色 LoRA 0.80 叠层",
                    tag_prompt, cfg=4.0, sampler="er_sde",
-                   loras=[{"name": lora_name, "weight": 0.90, "role": "style"},
+                   loras=[{"name": lora_name, "weight": 0.90, "role": lora_role},
                           {"name": "<character_lora>", "weight": 0.80, "role": "character"}]),
         _eval_item("D1", "D", "画风 LoRA + euler 30 步（Tag）", tag_prompt, cfg=4.0,
                    loras=list(style_lo)),
@@ -529,6 +533,7 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
 
     prev: dict | None = None
     first_norm: float | None = None
+    multi_tier = len(files) > 1
     rows: list[dict] = []
     print(f"[audit] {len(files)} 档权重；纯 CPU（safetensors + numpy）")
     for path in files:
@@ -542,7 +547,7 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
                 first_norm = prev["global_norm"]
         if first_norm is None and cur["global_norm"] > 1e-12:
             first_norm = cur["global_norm"]
-        if first_norm and cur["global_norm"] > 1e-12:
+        if multi_tier and first_norm and cur["global_norm"] > 1e-12:
             norm_ratio = cur["global_norm"] / first_norm
         # 连续两档都保持高余弦才判 SATURATION_KNEE，避免单档随机波动误报。
         prev_cos_prev = rows[-1]["cos_prev"] if rows else None
@@ -570,17 +575,18 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
         prev = cur
 
     # SATURATION_KNEE 前后各留一档作为 A/B 候选（最多 3 个）
-    knee_indices = [i for i, row in enumerate(rows) if row["saturation_knee"]]
+    eligible = [i for i, row in enumerate(rows) if row["verdict"] != "FAIL"]
+    knee_indices = [i for i in eligible if rows[i]["saturation_knee"]]
     if knee_indices:
         candidates: set[int] = set()
         for idx in knee_indices:
             for cand in (idx - 1, idx, idx + 1):
-                if 0 <= cand < len(rows):
+                if cand in eligible:
                     candidates.add(cand)
         for idx in sorted(candidates)[:3]:
             rows[idx]["recommended"] = True
-    else:
-        for idx in range(max(0, len(rows) - 3), len(rows)):
+    if not knee_indices or not any(row["recommended"] for row in rows):
+        for idx in eligible[-3:]:
             rows[idx]["recommended"] = True
 
     ds.ensure_dirs()
@@ -608,8 +614,10 @@ def cmd_audit(ds, weights: str | None = None, base_model: str | None = None,
     matrix_path = None
     if export_eval_matrix:
         from . import manifest
-        trigger = manifest.ensure(ds).trigger
-        matrix = build_eval_matrix(ds.name, trigger)
+        mf = manifest.ensure(ds)
+        trigger = mf.trigger
+        kind = str(mf.cfg("kind", "style") or "style")
+        matrix = build_eval_matrix(ds.name, trigger, kind)
         matrix_path = ds.pipe_dir / "eval_matrix.json"
         matrix_path.write_text(json.dumps(matrix, ensure_ascii=False, indent=2) + "\n",
                                encoding="utf-8")

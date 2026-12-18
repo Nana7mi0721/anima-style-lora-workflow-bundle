@@ -49,11 +49,13 @@ num_windows 2) already match the published config exactly.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import os
 import sys
 import time
+import traceback
 import warnings
 from pathlib import Path
 
@@ -92,6 +94,20 @@ from PIL import Image, ImageDraw, ImageFile
 # guard and its strict truncation check both get in the way of that.
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = None
+
+
+def _release_cuda(exc: BaseException | None = None) -> None:
+    """Drop traceback frames, collect Python objects, then release CUDA cache."""
+    if exc is not None and exc.__traceback__ is not None:
+        traceback.clear_frames(exc.__traceback__)
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 # --------------------------------------------------------------------------- #
 # constants
@@ -314,6 +330,10 @@ def load_image_rgb(path: Path) -> Image.Image:
                 arr = arr.astype(np.uint8)
             return Image.fromarray(arr, mode="L").convert("RGB")
 
+        if mode in ("RGBA", "LA") or (mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(bg, rgba).convert("RGB")
         if mode != "RGB":
             im = im.convert("RGB")
         else:
@@ -575,6 +595,9 @@ def _predict_one(model, crop, gate, amp_dtype):
         with torch.autocast("cuda", dtype=amp_dtype):
             return _call()
     except (RuntimeError, TypeError) as exc:
+        if "out of memory" in str(exc).lower() or "outofmemory" in type(exc).__name__.lower():
+            # OOM 不能靠再跑一遍 fp32 解决（反而占更多显存），交回上层处理。
+            raise
         _log(f"[warn] autocast {amp_dtype} failed ({exc.__class__.__name__}); retrying fp32")
         return _call()
 
@@ -628,6 +651,8 @@ def _predict_many(model, crops, gate, amp_dtype, batch_size: int):
             return [_parse_dets(chunk) for chunk in chunks]
         _log("[warn] predict(list) returned a non-list; falling back to sequential tiles")
     except (RuntimeError, TypeError, ValueError) as exc:
+        if "out of memory" in str(exc).lower() or "outofmemory" in type(exc).__name__.lower():
+            _release_cuda(exc)
         _log(f"[warn] batched tile predict unsupported ({exc.__class__.__name__}); "
              "falling back to sequential tiles")
     return [_parse_dets(_predict_one(model, crop, gate, amp_dtype)) for crop in crops]
@@ -862,6 +887,8 @@ def main(argv=None) -> int:
                 print(json.dumps(result), flush=True)
                 _log(f"[batch] {index}/{total} {Path(image).name} ratio={result['text_area_ratio']:.4f}")
             except Exception as exc:
+                if "out of memory" in str(exc).lower() or "outofmemory" in type(exc).__name__.lower():
+                    _release_cuda(exc)
                 print(json.dumps({"id": item_id, "image": str(image or ""),
                                   "error": f"{type(exc).__name__}: {exc}"}), flush=True)
                 _log(f"[batch] {index}/{total} {image} FAILED: {type(exc).__name__}: {exc}")

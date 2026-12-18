@@ -16,8 +16,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, buildArgs, datasetFacts, resolvePython, resolveStagePython, stageParamError } from '../lib/run.js'
+import { RUN_OUTPUT_PROPERTIES, STAGE_PARAMS, assertSafeDataset, buildArgs, datasetFacts, resolvePython, resolveStagePython, stageParamError } from '../lib/run.js'
 import { registerAnimaTools } from '../lib/tools.js'
+import { applyPatch } from '../lib/settings.js'
 
 const bundleRoot = fileURLToPath(new URL('..', import.meta.url))
 const errors = []
@@ -107,6 +108,10 @@ check(stageParamError('init', { stage: 'init', dataset: 'd', apply: false }) ===
   'apply:false 视同没传（不误报）')
 check(stageParamError('dict-check', { stage: 'dict-check', tags: '1girl' }) === '',
   'dict-check 可以不带 dataset')
+check(stageParamError('synonyms', { stage: 'synonyms' }) === '',
+  'synonyms 可以不带 dataset')
+check(stageParamError('rename', { stage: 'rename', dataset: 'd', move: true }).includes('move'),
+  'rename 不再接受死参数 move')
 
 // ---- 2.5 保留策略（hygiene）参数真的下发 ------------------------------------
 // 用户 m05904：反复跑 batch 不该往磁盘堆备份。三个旋钮必须能按次覆盖，
@@ -298,6 +303,47 @@ registerAnimaTools({
 const fallbackValue = await defs3.get('anima_status').execute({ dataset: 't' }, { signal: undefined })
 check(fallbackValue.raw === 1 && fallbackValue.captions === 0 && fallbackValue.strays === 0,
   'anima_status 在 status --json 不可用时退回 datasetFacts')
+
+// ---- WO-21：原型污染 / 只读键绕过 / 数据集路径穿越 -------------------------
+const polluted = applyPatch({}, {
+  set: { '__proto__.polluted': 'x', 'constructor.prototype.bad': 'y', 'wash.__proto__.evil': 'z' },
+  unset: ['__proto__.polluted'],
+})
+check(polluted.refused.length === 4 && !('polluted' in {}) && !('bad' in {}),
+  `设置写入拒绝原型污染段（refused=${polluted.refused.join(',')}）`)
+check(JSON.stringify(polluted.next) === '{}', '原型污染键没有落进配置树')
+for (const key of ['.home', 'home.sub', 'HOME.x']) {
+  const guarded = applyPatch({}, { set: { [key]: 'x' } })
+  check(guarded.refused.includes(key), `只读键 ${key} 被拒绝（不能靠大小写/前缀绕过）`)
+}
+for (const bad of ['', '.', '..', '../escape', 'a/b', 'a\\b', 'C:', '.hidden', '_pipeline']) {
+  let rejected = false
+  try { assertSafeDataset(tmpHome, bad) } catch { rejected = true }
+  check(rejected, `非法数据集名被拒绝：${JSON.stringify(bad)}`)
+}
+check(assertSafeDataset(tmpHome, 'ok_name') === 'ok_name', '合法数据集名通过')
+check(typeof statusValue.conflicts === 'string' && !statusValue.conflicts.includes('ReferenceError'),
+  `anima_status conflictLine 不报 ReferenceError（${statusValue.conflicts}）`)
+
+// ---- WO-22：runtime 层 animasl.config.json 的解释器覆盖要热生效 -------------
+const hotTmp = mkdtempSync(join(tmpdir(), 'animasl-hot-'))
+const hotPy = join(hotTmp, 'hot-python.exe')
+writeFileSync(hotPy, '')
+mkdirSync(join(hotTmp, '.animasl'), { recursive: true })
+writeFileSync(join(hotTmp, '.animasl', 'animasl.config.json'),
+  JSON.stringify({ python: hotPy, ml_python: hotPy }), 'utf8')
+const hotRuntime = {
+  config: () => ({
+    python: '',
+    mlPython: '',
+    home: hotTmp,
+    runtimeDir: join(hotTmp, '.animasl'),
+    pythonDir: join(hotTmp, 'python'),
+    animaLoraDir: '',
+  }),
+}
+check(resolvePython(hotRuntime) === hotPy, 'runtime 层 python 热生效（优先于插件默认空值）')
+rmSync(hotTmp, { recursive: true, force: true })
 rmSync(tmpHome, { recursive: true, force: true })
 
 console.log(errors.length === 0

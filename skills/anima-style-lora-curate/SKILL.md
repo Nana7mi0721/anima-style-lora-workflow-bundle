@@ -46,7 +46,7 @@ anima_stage(stage:"dedup", dataset:"X", apply:true)        # 移入 _excluded/du
 |---|---|---|---|
 | 1 | 文件 md5 相同 | — | 同图重复下载（跨源常见） |
 | 2 | pHash 汉明距离 | ≤ 4 | 缩放/重压/加水印的同一张图 |
-| 3 | SSIM 复核 | ≥ 0.97 | 对 pHash 命中的候选再算一次，避免不同图撞 pHash |
+| 3 | SSIM 复核 | ≥ 0.995 | 对 pHash 命中的候选再算一次，避免不同图撞 pHash |
 
 保留策略：**分辨率×文件体积最大者**（同图里最大那张保留原样，其余剔除）。分组用并查集，一组保留一张。
 
@@ -172,7 +172,7 @@ anima_stage(stage:"text", dataset:"X", apply:true)                       # 确�
   - 默认策略只将文字占比 `> 8%` 判为 `patch`；当差分图/同人图满屏都是 `< 8%` 的小拟声词/吐槽小字时，默认 `detectOnly` 会报 `patch=0, drop=0, 小字保留 N`，**切勿据此以为“不用修补”**！
   - 小字/拟声词场景如需清理，应先跑 `detectOnly:true` + `patchSmall:true` 看拼图效果；拟声词带白色描边时默认 `dilate:6` 易留白边，可征得用户同意后调至 `dilate:12~16`（不擅自改用户未拍板的阈值）。
 - **多轮不同阈值检测用 `masksTag` 隔离目录**：例如 `masksTag:"t015"` 与 `masksTag:"t008"` 分别落盘到 `_pipeline/masks/t015/` 与 `_pipeline/masks/t008/`（同时写入 `_run_meta.json`），避免低阈值误检轮覆盖可信结果。
-- 检测类别：`text` / `onomatopoeia` / `bubble` / `panel`；推荐阈值 text 0.25、onomatopoeia 0.2、bubble 0.5、panel 0.5。
+- 检测类别：`text` / `onomatopoeia` / `bubble` / `panel`；工作流默认阈值为 text 0.30、onomatopoeia 0.25、bubble 0.5、panel 0.5。
 - **默认只把 text + onomatopoeia 计入修补掩膜**；`panel`（分格线）与 `bubble`（对白框）要看情况——整页漫画才需要，单张插画修补掉分格线会毁构图。
 - 面积占比决策（可调）：
   - `> 8%`（`text_warn_ratio`）→ 送修补；

@@ -5,7 +5,7 @@ description: Anima 风格 LoRA 数据集流水线的总纲：阶段顺序与推�
 
 # SKILL：Anima 风格 LoRA 数据集流水线
 
-目标产物：`<home>/datasets/<name>/` 下一套筛干净的图片 + 合规 caption，外加 `train_configs/<name>/` 的训练配置三件套。
+目标产物：`<home>/datasets/<name>/` 下一套筛干净的图片 + 合规 caption，外加 `train_configs/<name>/` 的训练配置四件套（stage1 / dataset / train bat / rationale）、`resume_<name>.bat` 与 `preflight.txt`。
 
 ## §1 目录契约
 
@@ -71,7 +71,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 `anima_status` 会多打一行 `图桶: clean 109图/109caption、watermark 33图/33caption`——**看到这行就不要再去数 `images/` 了**。
 
-`<home>` 默认 `E:/LoRA_Train`，可用插件配置或 `--home` 覆盖。训练配置落在 `<home>/train_configs/<name>/`（`<name>_lora_stage1.toml` + `dataset_<name>.toml` + `train_<name>.bat` + `rationale.md` + `preflight.txt`）。
+`<home>` 默认 `E:/LoRA_Train`，可用插件配置或 `--home` 覆盖。训练配置落在 `<home>/train_configs/<name>/`（`<name>_lora_stage1.toml` + `dataset_<name>.toml` + `train_<name>.bat` + `rationale.md` + `resume_<name>.bat` + `preflight.txt`）。
 
 ### 状态文件的所有权（谁写、谁读——真实使用里全靠这个）
 
@@ -142,7 +142,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | verify | `anima_stage(stage:"verify", dataset:"X")` / `online:true` | 图桶里的 `*.txt` | wash_verify.csv | 覆盖报告（**只读**）。查形态 + 内容闸门 + **触发词位置与无空格校验** + **冲突族** + **水印区一致性**；支持 `wash_rules.json` 的 `ignore_issues` 项目级白名单 |
 | dict-check | `anima_stage(stage:"dict-check", dataset:"X")` / `tags:"a, b"` | caption 或显式标签 | 终端输出（不写盘） | 不存在时给**形近候选**或**同族高频标签**；被 danbooru 别名表能归一的会注明（`chinese_dress → qipao`、`onomatopoeia → sound effects`） |
 | synonyms | `anima_stage(stage:"synonyms", apply:true)` | —（走网络） | `tag_aliases` 那份 json（41k 条，落盘一次） | 拉 danbooru **活跃别名表**；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 重拉）。**新机器/首次做打标前跑一次** |
-| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 五件套 + **preflight.txt** | v0.3：`vramTier`（8g 默认 768+TE Cache；12g/24g 1024+洗牌+dropout 0.05）、`alphaMode`（默认 half 32/16）、`optimizer`（AdamW8bit `betas=(0.9,0.99)` / CAME）、`scheduler`（默认 constant_with_warmup）、`rfPreset`（detail 1.3/1.0，lighting 1.2/2.0）；默认步数制只写 `max_train_steps`/`save_every_n_steps`，显式 `epochs` 才写 `max_train_epochs`/`save_every_n_epochs`；保护桶按 22% 有效曝光自动配平（r>3 告警）；`U_eff` 预算写进 preflight/rationale。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶 k>4 用 `floor(2·base/k)` |
+| makecfg | `anima_stage(stage:"makecfg", dataset:"X", kind:"style", trigger:"@xxx", subdirs:"diff1:4,diff2:3")` | 图桶 + manifest | `train_configs/X/` 四件套（stage1 / dataset / train bat / rationale）+ `resume_<name>.bat` + **preflight.txt** | v0.3：`vramTier`（8g 默认 768+TE Cache；12g/24g 1024+洗牌+dropout 0.05）、`alphaMode`（默认 half 32/16）、`optimizer`（AdamW8bit `betas=(0.9,0.99)` / CAME）、`scheduler`（默认 constant_with_warmup）、`rfPreset`（detail 1.3/1.0，lighting 1.2/2.0）；默认步数制只写 `max_train_steps`/`save_every_n_steps`，显式 `epochs` 才写 `max_train_epochs`/`save_every_n_epochs`；保护桶按 22% 有效曝光自动配平（r>3 告警）；`U_eff` 预算写进 preflight/rationale。四件套内容全同不写盘；`preflight.txt` 原地刷新；`diff*` 桶 k>4 用 `floor(2·base/k)` |
 | audit | `anima_stage(stage:"audit", dataset:"X", exportEvalMatrix:true)`（可传 `weights` / `baseModel`） | 训练产出的 `*.safetensors` | `_pipeline/audit_report.csv` + `audit_summary.md`（+ `eval_matrix.json`） | **纯 CPU、只读权重**。L1 硬门禁（NaN/Inf、`_orig_mod.`、`llm_adapter`、28 blocks/280 linears、DEAD_LAYER、final_layer/高秩 modulation）；L2 QR-Core Frobenius 范数、早/深层比 >1.15 告警、可选 `baseModel` 算 ρ_l；L3 SVD 有效秩 <4 / E1>0.60 / K99 压缩提示；L4 多档 `cos_prev>0.985` 且 `norm>2×` 标 SATURATION_KNEE 并推荐 2–3 个 A/B 档位。`weights` 省略时自动扫描 `output_dir/<name>_lora/*.safetensors` |
 
 顺序不是死板的：`text` 必须在 `rename` 前（rename 后文件名与 raw_posts.jsonl 的对应关系会断，text 报告就不好回溯）；`wash` 必须在 `rename` 后（caption 文件名跟新编号走）；`thumbs` 可以在 `screen` 前先跑一遍用于人工看；**`enrich` 要在 `text` 之前**（修补改像素 ⇒ md5 变了对不上原帖；local 图源没有 booru 标签时它是唯一的 A 源）。
@@ -166,7 +166,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | `verify` / `review-list` / `dict-check` | **只读**，没有 `apply`（`verify` 可以 `trigger` 覆盖，`dict-check` 可以只给 `tags` 不给 dataset） |
 | `force` | 只在 `init`、`enrich`、`makecfg` 上存在 |
 | `enrich` 的 `noPixiv` | 关掉「md5 不中就用文件名里的 pixiv id 再兜一次」这条支路（默认开着） |
-| `workSet` | `dedup` / `screen` / `thumbs` / `text` / `rename` / `families` / `wash` / `verify` / `exclude` 都能限定只看某些图桶（`"clean,watermark"`）；不传就是全部桶 |
+| `workSet` | `dedup` / `screen` / `thumbs` / `text` / `rename` / `families` / `autotag` / `wash` / `verify` / `exclude` 都能限定只看某些图桶（`"clean,watermark"`）；不传就是全部桶 |
 | `exclude` | 默认 dry-run，要 `apply:true`；没有 `dryRun`（反过来也一样） |
 
 `fix-caption` 的 `add`/`remove`/`set` 三个参数至少要给一个；`set` 是整条替换，给了它 `add`/`remove` 会被忽略。
@@ -184,7 +184,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | caption 形态规范化（单行/小写/`", "` 分隔/20~45 标签/七槽位排序/触发词置首/别名归一/否定式剔除） | 本 bundle 的 `wash` 阶段（规则引擎，可复现） |
 | 「这张图该打什么标签」的语义判断、三源优先级、什么该写什么不该写 | `anima-style-lora-caption` skill |
 | 批量自动打标（PixAI Tagger v1.0 主 / Camie v2 备，原生 `autotag` 阶段） | 本 bundle 的 `autotag` 阶段 |
-| 三件套文件的生成（字段、默认值、文件命名、rationale.md） | 本 bundle 的 `makecfg` 阶段 |
+| 四件套与 `resume_<name>.bat` / `preflight.txt` 的生成（字段、默认值、文件命名、rationale.md） | 本 bundle 的 `makecfg` 阶段 |
 | rank / LR / epochs / repeats / 分辨率怎么定、第二轮怎么调 | `anima-lora-config` skill |
 
 即：**「写什么」问 caption skill，「能不能开跑」问 config skill，「文件长什么样、放哪里、跑没跑过」问本 bundle 的工具。**
@@ -226,7 +226,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 9. **`anima_status` 健康度按内容标签（不含 `@trigger`）计数**，并分列含触发词最高值，与 `preflight` 口径完全统一；同时检查触发词是否含空格。
 10. **淘汰图用 `exclude`，不要直接删文件**：`exclude names:"0007-0012" reason:"user" apply:true`（支持逗号/区间/通配/`@清单`）会把图+同名 txt 移进 `_excluded/`、记进 `user_deleted.json`。删错了 `undo:true` 搬回原桶；手删补账用 `missing:true`。
 11. **每次写 caption 后看一眼 `wash_diff.csv`**：首次无基线会标注 `initial-no-baseline`（`before_tags=0` 不代表清空）；非首轮若出现"清空"或大面积"删除"先停下来问用户。
-12. **`wash` 报 `A=none` 时先看图源类型**：若是 pawchive / Fanbox / 纯 Pixiv 源，天然没有 booru 标签（`enrich` 命中率仅 0~8%），直接走自动打标器（Anima Tagger）+ 视觉复核即可，不必反复重跑 `enrich`（可在 `wash_rules.json` 配 `ignore_a_none_warning:true` 消噪）；若来源是 booru 却报 `A=none`，再查 `enrich` / `raw_posts.jsonl`。
+12. **`wash` 报 `A=none` 时先看图源类型**：若是 pawchive / Fanbox / 纯 Pixiv 源，天然没有 booru 标签（`enrich` 命中率仅 0~8%），直接走原生 `autotag`（如 `pixai-v1`）+ 视觉复核即可，不必反复重跑 `enrich`（可在 `wash_rules.json` 配 `ignore_a_none_warning:true` 消噪）；若来源是 booru 却报 `A=none`，再查 `enrich` / `raw_posts.jsonl`。
 13. **项目级容忍白名单**：用户已拍板放行的项（如特定 `conflict-hair-length`、`too-many-tags`），写入 `_pipeline/wash_rules.json` 的 `"ignore_issues": [...]`，避免 `verify` 与 `makecfg preflight` 每轮重复刷屏。
 14. **分桶搬迁或改分辨率后必清缓存**：图片从 `images/` 搬进 `diff*` 后，`images/latent_cache/`、`images/cache_text_encoder/`、`_pipeline/image_cache.sqlite`、`_pipeline/masks/` 不会自动跟桶走，必须手动清理再开训。
 15. **数据集涨得快先看 `anima_status` 的 `占用:` 行，别急着删**；想少留副产物调 `hygiene`（设置页「空间与备份」）。
@@ -243,7 +243,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 
 ## §5 训练与训练后体检
 
-本流水线到「生成训练配置三件套」+「训练后 `audit` 静态体检」为止。开跑训练、看 loss、采样验证是下一步的事：
+本流水线到「生成训练配置四件套 + `resume_<name>.bat` + `preflight.txt`」与「训练后 `audit` 静态体检」为止。开跑训练、看 loss、采样验证是下一步的事：
 `cd /d E:\LoRA_Train\train_configs\<name>` 然后跑 `train_<name>.bat`。跑完训练后用 `anima_stage(stage:"audit", dataset:"X", exportEvalMatrix:true)` 做零 GPU 静态体检（L1 硬门禁 / L2 QR-Core 范数 / L3 SVD 谱秩 / L4 多档轨迹拐点），产出 `_pipeline/audit_report.csv`、`audit_summary.md` 和 14 项验图矩阵；要动参数回 `anima-lora-config` skill。
 
 ## §6 常见故障
@@ -264,7 +264,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | caption 里出现 `|`、`@ @` 这种碎片 | 旧版把 `:|`（14,582 帖）当标点洗坏了 —— 现在纯符号/表情标签原样保留。仍出现就 `fix-caption` 修那一条 |
 | `makecfg` 报"图片数比预期多一倍" | 旧版把子目录和 `images/` 里的同一张图算两遍；现在按内容指纹跨桶去重，硬链接/副本只算一次 |
 | 图片很小/被拉伸 | 检查 screen 的 min_short_side 与 makecfg 的 bucket_no_upscale；resize 不创造信息 |
-| 训练 OOM | 不在本流程内，但先确认 resolution：8GB 建议 1024 |
+| 训练 OOM | 不在本流程内，但先确认 resolution：8GB 建议 768（`vramTier:"8g"`），12GB+ 用 1024 |
 
 ### 这些坑已经修好了（看到旧现象先更新装机副本）
 
@@ -290,7 +290,7 @@ anima_stage(stage:"families", dataset:"X", apply:true)  # 建 diff<k>/ 桶、整
 | `refreshSource` 全有/全无（要么不复活、要么全复活） | 已修：三级 —— 默认（差集+手删名单）/ `refreshBooru:true`（只忽略手删名单）/ `refreshSource:true`（全放开） |
 | `:|` 被洗成 `|`、`@_@` 被洗成 `@ @` | 已修：纯符号/表情标签白名单（`:|` `>_<` `o_o` `0_0` `@_@` `...` `♪` …）原样保留，词典里都有 |
 | 水印族标签要一张张 `fix-caption` 删 | 已修：`dropMarks:true` 一次丢掉 `mark_tags` 整类（给已经清过水印的桶用） |
-| 洗完看不到"这次改了什么"（得自己 diff） | 已修：写 caption 前自动快照 `captions_prev/`（留 3 份）、写完后出 `wash_diff.csv` 并打印 `本次改动 N 张（新增/删除/清空）` |
+| 洗完看不到"这次改了什么"（得自己 diff） | 已修：写 caption 前自动快照 `captions_prev/`（默认留 1 代）、写完后出 `wash_diff.csv` 并打印 `本次改动 N 张（新增/删除/清空）` |
 | 用户手删了 4 张图，工具下一轮只说"少了 4 张"，不知道是谁、也没找回路径 | 已修：`exclude` 阶段（移进 `_excluded/` + 记 `user_deleted.json`，`undo` 能按账本搬回原桶，`missing:true` 给历史手删补账） |
 | `makecfg` 把 142 张算成 284 张（`images/` 与子目录双计） | 已修：按内容指纹跨桶去重；整桶都是副本时跳过并说明"想同时训练两个版本就改文件名，别用硬链接" |
 | 跑了几轮后不知道磁盘被什么占了、也不敢删任何东西 | 已修：`anima_status` 最后一行报 `占用: 共 X ｜ 数据/«_pipeline（thumbs·masks·orig_text·快照）/00_raw/_excluded»` 并**点名可回收的部分**；累积型文件都有上限（配置段 `hygiene`：caption 快照 1 代、批次快照 3 份、makecfg 备份 1 代、掩膜成功后清），`text`/`thumbs` 结束时自报体积 |

@@ -295,7 +295,9 @@ def main() -> int:
         store = json.loads(store_path.read_text(encoding="utf-8"))
         check(store["totals"] == {"families": 2, "duplicates": 1},
               f"families.json totals（{store['totals']}）")
-        check(len(store["image_set"]) == 6, f"image_set 记 6 张保留图（{len(store['image_set'])}）")
+        check(len(store["image_set"]) == 7
+              and all(isinstance(x, list) and len(x) == 3 for x in store["image_set"]),
+              f"dry-run 的 image_set 记 7 张全量输入 [rel,size,mtime]（{len(store['image_set'])}）")
 
         merged = [f for f in store["families"] if f["size_before"] == 6]
         check(len(merged) == 1, "跨源合并后的家族有 6 个成员")
@@ -320,6 +322,9 @@ def main() -> int:
         # -- 2) apply ------------------------------------------------------
         print("\n[apply]")
         res2 = cmd_families(ds, apply=True)
+        store_apply = json.loads(store_path.read_text(encoding="utf-8"))
+        check(len(store_apply["image_set"]) == 6,
+              f"apply 的 image_set 只记 6 张 kept（{len(store_apply['image_set'])}）")
         check(res2["applied"] is True, "apply 的 applied 为 True")
         check(res2["families"] == 2 and res2["duplicates"] == 1, "apply 与 dry-run 结论一致")
         check(names(ds.root / "diff5") == sorted(
@@ -355,6 +360,18 @@ def main() -> int:
         res5 = cmd_families(ds, rebuild=True)
         check(res5["families"] == 2 and res5["images_after"] == 6,
               f"rebuild=True 重算仍是 2 族 6 张（{res5['families']}/{res5['images_after']}）")
+
+        # -- 5) 保护桶不参与差分分族 -------------------------------------
+        print("\n[protect skip]")
+        protect_dir = ds.root / "protect"
+        protect_dir.mkdir()
+        shutil.copy2(ds.root / "diff5" / "a1.png", protect_dir / "p1.png")
+        (protect_dir / "p1.txt").write_text("1girl, solo, protect", encoding="utf-8")
+        res6 = cmd_families(ds, rebuild=True)
+        check(res6["images_before"] == 6 and "protect" not in res6["buckets"],
+              f"families 跳过 protect/（{res6['images_before']} 张主桶 / buckets={res6['buckets']}）")
+        check(names(protect_dir) == ["p1.png", "p1.txt"],
+              "protect/ 里的文件没有被改名或搬走")
     finally:
         if KEEP:
             print(f"\n[familes-offline] 保留现场 {ds.root}")

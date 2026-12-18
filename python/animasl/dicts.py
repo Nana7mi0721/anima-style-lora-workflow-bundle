@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import os
+import tempfile
 import urllib.parse
 import json
 import sqlite3
@@ -238,11 +239,11 @@ def _db_is_current(cache: Path, signature: str) -> bool:
 
 
 def _build_db(cache: Path, paths: dict[str, Path | None], signature: str) -> None:
-    tmp = cache.with_name(cache.name + ".part")
-    try:
-        tmp.unlink()
-    except OSError:
-        pass
+    # mkstemp 保证并发构建时各自写自己的 .part，不会两个进程抢同一个文件名。
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(cache.parent), prefix=f".{cache.name}.", suffix=".part")
+    os.close(fd)
+    tmp = Path(tmp_name)
     con = sqlite3.connect(str(tmp))
     try:
         con.execute("PRAGMA journal_mode=DELETE")
@@ -436,7 +437,7 @@ def _load_sources(cfg) -> TagDict:
                 if names:
                     for alt in names.split(","):
                         alt = alt.strip().replace(" ", "_")
-                        if alt and alt not in td.alias_to_canonical:
+                        if alt and alt != name and alt not in td.alias_to_canonical:
                             td.alias_to_canonical[alt] = name
 
     extra = paths["aliases"]
@@ -540,10 +541,11 @@ def cmd_synonyms(cfg, apply: bool = False, refresh: bool = False, limit: int = 0
 
     from . import net
 
-    dest = Path(str(cfg.get("tag_aliases") or ""))
-    if not str(dest):
+    raw_dest = str(cfg.get("tag_aliases") or "").strip()
+    if not raw_dest:
         print("[synonyms] 配置里没有 tag_aliases，先补上路径")
         return 2
+    dest = Path(raw_dest)
     if dest.exists() and not refresh:
         try:
             have = json.loads(dest.read_text(encoding="utf-8"))
@@ -591,7 +593,7 @@ def cmd_synonyms(cfg, apply: bool = False, refresh: bool = False, limit: int = 0
             cur = out[cur]
         flat[alt] = cur
 
-    multi = sum(1 for v in flat.values() if v != out.get(v, v))
+    multi = sum(1 for alt, v in flat.items() if v != out.get(alt, alt))
     print(f"[synonyms] 拉到 {len(flat)} 条活跃别名（{ok_pages} 页，{time.time()-t0:.0f}s），"
           f"其中 {multi} 条压平了多级别名链")
     for probe in ("chinese_dress", "amber_eyes", "low_angle", "sofa", "hair_clip", "gemstone"):

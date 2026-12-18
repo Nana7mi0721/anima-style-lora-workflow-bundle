@@ -1,6 +1,6 @@
 # dsh-anima-style-lora
 
-DSH 插件 + skill + agent 预设：**Anima 风格 LoRA 全流程**（下载 → 导入 → 差分家族整理 → 去重筛选 → 文字检测修补 → 重排编号 → 打标洗标 → 训练配置三件套）。
+DSH 插件 + skill + agent 预设：**Anima 风格 LoRA 全流程**（下载 → 导入 → 差分家族整理 → 去重筛选 → 文字检测修补 → 重排编号 → 打标洗标 → 训练配置 → 训练后静态体检）。
 
 设计分工：**重活是宿主插件（确定性 Python 工具箱），判断是 skill。**
 训练本身不在本流水线范围内（用 `Anima-Standalone-Trainer` 自己跑）。
@@ -95,7 +95,7 @@ init → import（含"跳过非图"与"拒绝 src=数据集根"）→ rename →
 **人工删掉的标签不复活**、`refreshSource` 才整体重洗、A 源体检告警、`wash_diff.csv` 快照差异）
 → exclude（淘汰 / `undo` 回原桶 / `missing` 补账）→ fix-caption 三种用法 →
 verify → dict-check → makecfg（LR 超区间报错、`allowOutOfBand` 放行、`preflight.txt` 的
-差异段），共 161 条断言，跑完删现场（`--keep` 保留）。`families` / 参数修复各自有离线回归：`test/families-offline.py`（52 项）、`test/wash-fixes-offline.py`（30 项）、`test/curate-fixes-offline.py`（58 项）、`test/net-fixes-offline.py`（31 项）+ `test/net-wo06-offline.py`（20 项，代理缓存 / 令牌桶 / 批量 md5 / yande 优先，全 fake 不联网）、`test/text-batch-offline.py`（16 项，三段式批处理只用 3 个子进程）、`test/text-fp-offline.py`（5 项，纯白条/低边缘误检过滤）。它抓到过：`import`/`fetch` 其实没有
+差异段），共 161 条断言，跑完删现场（`--keep` 保留）。`families` / 参数修复各自有离线回归：`test/families-offline.py`（55 项）、`test/wash-fixes-offline.py`（47 项）、`test/curate-fixes-offline.py`（67 项）、`test/net-fixes-offline.py`（31 项）+ `test/net-wo06-offline.py`（21 项，代理缓存 / 令牌桶 / 批量 md5 / yande 优先，全 fake 不联网）、`test/text-batch-offline.py`（30 项，三段式批处理只用 3 个子进程）、`test/text-fp-offline.py`（5 项，纯白条/低边缘误检过滤）。它抓到过：`import`/`fetch` 其实没有
 `apply`、wash 会把标签规范成空格形、缩略图落在 `_pipeline/thumbs` 而不是数据集根、
 `exclude --undo` 把图恢复到 `images/` 而不是它原来的桶（`user_deleted.json` 当时没记 `bucket`）。
 
@@ -204,8 +204,8 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 | `screen` | `minShortSide`(512)、`minBytes`(102400)、`earliest`(2015-01-01) | `screen_report.csv` + `review_queue.csv` |
 | `thumbs` | `maxSide`(1536)、`prune`、`includeImages`、`names`（只做这几张：`0001,0002` / `0001-0012` / `0001*`） | `_pipeline/thumbs/`（视觉子代理只能看这个） |
 | `text` | `warnRatio`(0.08)、`dropRatio`(0.30)、`patchSmall`、`thresholds`、`dilate`(6)、`keepMasks` | `masks/`（修补成功后清掉本次用过的）、`text_report.csv`；修补后自动把 `wash` 标 stale |
-| `text-rollback` | `names`（只恢复这几张，省略则全部） | 从 `_pipeline/orig_text/` 把修补前的原图搬回去。**`text --apply` 是不可逆的**——RF-DETR 会把纯白 censor bar（平坦色块）与裸露皮肤/肢体（抬起的小腿＋黑高跟鞋）误当文字，LaMa 一补就回不去；这是唯一的后路，恢复后自动把 `wash` 标 stale |
-| `rename` | `start`(1)、`digits`(4)、`move`、`workSet` | 桶内就地重排、跨桶编号连续；`<桶>/0001.ext` + `rename_map.csv`（只追加，带 `bucket` 列）+ `per_image.json` |
+| `text-rollback` | `names`（只恢复这几张，省略则全部） | 从 `_pipeline/orig_text/` 把修补前的原图写回图桶、把 `text_report.csv` 的 `patched` 清零并更新 `per_image.json`，恢复后自动把 `wash` 及后续阶段标 stale。**`text --apply` 是不可逆的**——RF-DETR 会把纯白 censor bar（平坦色块）与裸露皮肤/肢体（抬起的小腿＋黑高跟鞋）误当文字，LaMa 一补就回不去；这是唯一的后路 |
+| `rename` | `start`(1)、`digits`(4)、`workSet` | 桶内就地重排、跨桶编号连续；`<桶>/0001.ext` + `rename_map.csv`（只追加，带 `bucket` 列）+ `per_image.json` |
 | `autotag` | `backend`（`pixai-v1` 默认 / `camie-v2` / `pixai-onnx`）、`generalThr`(0.35)、`characterThr`(0.50)、`ratingThr`(0.41)、`dropCategories`、`onlyMissing`(默认 true)、`overwrite`、`limit`、`workSet`；`apply` 才写盘 | 默认 dry-run 只出 `_pipeline/autotag_report.csv`；apply 后写 `<桶>/<stem>.txt` 并记 `per_image.json`（`caption_source="autotag"`），写前自动快照。style 默认丢 `style,copyright,meta`，character 默认丢 `character,copyright,meta`；评级默认保留（`dropCategories` 含 `rating` 才剥离） |
 | `wash` | `trigger`、`rules`、`minTags`/`maxTags`、`prefer`(A\|C)、`dropMarks`、`refreshBooru`(只忽略手删名单)、`refreshSource`(最狠：连手删名单都不看)、`nlMode`、`keepSnapshots`、`noImages`、`workSet` | 每个图桶里的 `NNNN.txt` + `wash_report.csv` + `review_todo.csv` + `wash_diff.csv`（本次 vs 上次改了哪些）+ `captions_prev/` 快照（留 1 代）；形态闸门含 `, ` 空格 / non-ascii / weight-syntax / escaped-parenthesis / 512 token 预算 |
 | `review-list` / `apply-review` | `payload` | 看图必答字段的往返 |
@@ -215,7 +215,7 @@ npm run uninstall:skills   # 只删这个脚本装的那一份
 | `dict-check` | 不给 `tags` 就查现有 caption（只按逗号切，多词标签不会被拆） | 终端输出：存在 / 别名可归一 / `post_count=0`（幻觉标签）/ 词典外 + 形近候选或同族高频标签，各带"出现在几张图里"；`safe/sensitive/explicit/nsfw` 等**评级词内置白名单**单列一行，不再报「词典里没有」 |
 | `synonyms` | `apply`、`refresh`、`limit` | 从 danbooru 拉一份**活跃别名表**（实测 41,423 条 / 42 页）存成 `tag_aliases`；默认 dry-run 只报条数，已有表就跳过（`refresh:true` 才重拉）。拉一次存下来，之后纯离线 |
 | `makecfg` | `kind`、`trigger`、`name`、`subdirs`、`dim`、`lr`、`epochs`、`resolution`、`vramTier`（8g/12g/24g）、`alpha`/`alphaMode`、`optimizer`（adamw8bit/came）、`scheduler`、`rfPreset`（detail/lighting）、`maxSteps`/`saveEveryNSteps`、`dedupMode`、`phashDistance`、`allowOutOfBand`、`shuffleTags`、`nlMode`、`keepBackups` | 四件套 + `resume_<name>.bat` + `preflight.txt`；v0.3：8g 默认 768px+TE Cache，12g/24g 默认 1024px+动态洗牌（caption dropout 0.05）；默认步数制只写 `max_train_steps`/`save_every_n_steps`，显式 `epochs` 才切 epoch 制；保护桶按 22% 有效曝光自动配平；四件套内容没变就不重写、备份按「代」清理（留 1 代），`preflight.txt` 是报告、原地刷新不备份 |
-| `audit` | `weights`（文件/目录，省略自动扫描）、`baseModel`（算 ρ_l）、`exportEvalMatrix` | 零 GPU 静态体检：L1 硬门禁（NaN/Inf、`_orig_mod.`、`llm_adapter`、28 blocks/280 linears、DEAD_LAYER、final_layer/高秩 modulation）+ L2 QR-Core 范数/早深层比 + L3 SVD 有效秩/能量集中度 + L4 多档轨迹余弦与范数拐点；输出 `_pipeline/audit_report.csv`、`audit_summary.md`，可选 `eval_matrix.json`（14 项 A/B/C/D 验图矩阵） |
+| `audit` | `weights`（文件/目录，省略自动扫描）、`baseModel`（算 ρ_l）、`exportEvalMatrix` | 零 GPU、只读权重、不改 checkpoint 的静态体检：L1 硬门禁（NaN/Inf、`_orig_mod.`、`llm_adapter`、28 blocks/280 linears、DEAD_LAYER、final_layer/高秩 modulation）+ L2 QR-Core 范数/早深层比 + L3 SVD 有效秩/能量集中度 + L4 多档轨迹余弦与范数拐点；写 `_pipeline/audit_report.csv`、`audit_summary.md`，可选固定 14 项 `eval_matrix.json`（A/B/C/D 验图矩阵） |
 
 **写盘语义按阶段分三类**（传了不支持的参数会在**执行前**报错，错误里列出该阶段支持的参数）：
 
@@ -398,7 +398,7 @@ wash   →  caption 的来源 A（booru 标签）+ 来源 C（同名 .txt sideca
 
 生成物里还有两件为「中断/续训」准备的东西：① `save_state = true` 默认打开（优化器/调度器状态只有几十 MB，中断后能真续训，不用从权重重启丢动量）；② 同目录的 `resume_<name>.bat`：步数制续训传 `--max_train_steps <总步数>`、epoch 制传 `--max_train_epochs <总轮数>`，并改 `--output_name` 防止覆盖旧 checkpoint。`epochs` 显式给的值**一律照用**；只有 `save_every_n_epochs` 必须整除 epochs 而调整时才打印 `epochs_note`。
 
-`audit` 阶段完全纯 CPU：用 `safetensors` + `numpy` 读 LoRA 权重，做四级静态体检并给出 SATURATION_KNEE 候选档；`exportEvalMatrix:true` 生成 14–16 项标准验图清单（A 风格/泛化/原生保留、B CFG 扫描、C 叠层、D 底模/Turbo 对照），负向统一为 `worst quality, low quality, blurry, jpeg artifacts, watermark`，不会混入未训练的 `score_9`。
+`audit` 阶段完全纯 CPU、只读 checkpoint：用 `safetensors` + `numpy` 读 LoRA 权重，做四级静态体检并给出 SATURATION_KNEE 候选档，只向 `_pipeline/` 写报告；`exportEvalMatrix:true` 固定生成 14 项标准验图清单（A 风格/泛化/原生保留、B CFG 扫描、C 叠层、D 底模/Turbo 对照），负向统一为 `worst quality, low quality, blurry, jpeg artifacts, watermark`，不会混入未训练的 `score_9`。
 
 `makecfg` 重跑不会堆垃圾：**四件套逐文件比对内容，没变就不重写、不备份**（`rationale.md` 里的「生成时间」不算内容变化），全都一样就打印「配置与现有文件完全一致，未写盘」；真的变了才把旧文件改名成 `<名字>.bak<时分秒>`（`force:true` 则不备份），并且 `.bak` 按**代**清理（默认只留最近 1 代，`keepBackups` / `hygiene.makecfg_backups` 可调）。**`preflight.txt` 是报告**：原地覆盖刷新，不进备份、不占一代 —— 同一份配置反复跑，磁盘上始终只有四件套 + 一份体检单。
 
@@ -489,7 +489,7 @@ danbooru 在 Cloudflare 后面，而它的规则大致是「**Chrome UA + 非浏
 |---|---|---|---|
 | **yande.re** | **不需要** | 什么都不用 | —（公开 `post.json`，代理只在被 reset 时才用） |
 | **danbooru** | 单标签不用，**多标签要用** | 设置页「凭据」分组填用户名 + API key（或 `DANBOORU_LOGIN` + `DANBOORU_API_KEY`） | 匿名只能查**单标签**且限速极严。`anima_doctor` 里那行 `danbooru.donmai.us HTTP 403` 是 Cloudflare 挑战页，**不代表 API 不可用**（curl 兜底会正常拿到 JSON） |
-| **pawchive.pw** | 公开接口不用 | 受限帖才需要：`cookies` 参数或 `cookies_file` 配置（Netscape `cookies.txt`） | 公开帖照抓；受限帖拿不到。**CDN 域名可能整体 SSL 失败/被 reset**：`archiveMode:zip` 改为帖子附件 ZIP + HTTP Range 局部读（只读目录与需要的条目，不整包下载），ZIP 内 GBK 文件名会自动还原；浏览器 UA 会被 403，`userAgent` 留空用内置可识别 UA 即可 |
+| **pawchive.pw** | 公开接口不用 | 受限帖才需要：`cookies` 参数或 `cookies_file` 配置（Netscape `cookies.txt`） | 公开帖照抓；受限帖拿不到。**默认 `archiveMode:auto` 先尝试直连 n1/n2 CDN，整帖失败且存在 `.zip` 附件时才回退 ZIP**；CDN SSL 全挂时可用 `archiveMode:zip` 走帖子附件 ZIP + HTTP Range 局部读（不整包下载），ZIP 内 GBK 文件名会自动还原。浏览器 UA 会被 403，`userAgent` 留空用内置可识别 UA 即可 |
 | **exhentai** | **必须** | 设置页「凭据」分组填 `ipb_member_id` / `ipb_pass_hash` / `igneous`，或 `cookies` 指向 `cookies.txt`（或 `EXHENTAI_*` 环境变量） | 直接报 `[fetch] exhentai 需要 cookies.txt 或 EXHENTAI_* 环境变量`。这条链路只做到"可调用"，第一次用先 `limit:5` 验证拿到的是原图而不是 `-thumb` |
 | **gelbooru** | — | **未实现**（当前只支持上面四个源） | `source` 传 `gelbooru` 会报未知来源 |
 

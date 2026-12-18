@@ -14,6 +14,7 @@ Common row schema:
 from __future__ import annotations
 
 import ast
+import html
 import os
 import re
 import struct
@@ -22,7 +23,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from . import net
 from .progress import emit as progress_emit
@@ -181,11 +182,31 @@ def build_name(prefix: str, post_id: Any, tag_hint: str, ext: str, out_dir: Path
     while len(str(out_dir / (base + ext))) > MAX_PATH_LEN and len(base) > 24:
         base = base[:-8].rstrip()
     cand, n = base, 1
-    while cand + ext in used:
+    # Windows 文件名大小写不敏感：`A.png` 与 `a.png` 会互相覆盖，判重必须 lower()。
+    existing = {str(name).lower() for name in used}
+    while (cand + ext).lower() in existing:
         n += 1
         cand = f"{base} ({n})"
     used.add(cand + ext)
     return cand + ext
+
+
+def _direct_image_source(url: str) -> bool:
+    """Only treat direct image URLs as a fallback source (never an /artworks/ HTML page)."""
+    try:
+        parsed = urlparse(str(url or ""))
+    except Exception:
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    path = parsed.path or ""
+    if "/artworks/" in path or "/artworks" in path:
+        return False
+    if host.endswith("pximg.net"):
+        return True
+    ext = os.path.splitext(path)[1].lower()
+    return ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif")
 
 
 def post_date(value: Any) -> str:
@@ -225,6 +246,9 @@ def _yande_pages(s, tags: str, want: int) -> dict[int, dict]:
             break
         if not data:
             break
+        if not isinstance(data, list):
+            print(f"  ! yande.re page {page}: 返回不是列表（{type(data).__name__}）")
+            break
         for post in data:
             pool[post["id"]] = post
         page += 1
@@ -245,6 +269,8 @@ def _yande_expand(s, pool: dict[int, dict]) -> None:
         except Exception:
             return
         if not data:
+            return
+        if not isinstance(data, list):
             return
         for post in data:
             pool[post["id"]] = post
@@ -587,6 +613,9 @@ def fetch_danbooru(cfg, ds, tags: str, limit: int, dry_run: bool = False) -> dic
             break
         if not data:
             break
+        if not isinstance(data, list):
+            print(f"  ! danbooru page {page}: 返回不是列表（{type(data).__name__}）")
+            break
         posts.extend(data)
         page += 1
         time.sleep(0.6)
@@ -605,7 +634,7 @@ def fetch_danbooru(cfg, ds, tags: str, limit: int, dry_run: bool = False) -> dic
         # g4ku 复盘 5.1 #9 就是这么丢了整批新帖。pixiv 直链**必须带 Referer**，
         # 否则 403（这就是 net.download 之外的专用路径）。
         src_url = str(post.get("source") or "")
-        pixiv_src = src_url if src_url.startswith("http") and "pixiv" in src_url else ""
+        pixiv_src = src_url if _direct_image_source(src_url) else ""
         if not url and not pixiv_src:
             rows.append({"source": "danbooru", "post_id": post.get("id"), "status": "no-file-url"})
             continue
@@ -1032,6 +1061,9 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
             break
         if not data:
             break
+        if not isinstance(data, list):
+            print(f"  ! pawchive offset {offset}: 返回不是列表（{type(data).__name__}）")
+            break
         posts.extend(data)
         offset += 50
         print(f"  offset {offset}: total {len(posts)}")
@@ -1141,7 +1173,7 @@ def fetch_pawchive(cfg, ds, creator: str, service: str = "patreon",
         print(f"  ZIP 通道：{zip_posts} 帖（直连 CDN 拿不到图，改用帖子附件 ZIP + Range 局部读）")
     if rows and not any(r.get("tags") for r in rows):
         print("  ! pawchive 帖子没有 booru 标签（enrich 命中率通常仅 0~8%）——"
-              "请直接按自动打标器（Anima Tagger）或视觉复核路线推进，不必反复重跑 enrich")
+              "请直接走原生 autotag（如 PixAI Tagger v1.0）或视觉复核路线，不必反复重跑 enrich")
     return {"rows": rows, "kept": len(posts), "dropped": 0, "ok": ok, "failed": fail,
             "covers_skipped": covers_skipped, "archives": archives,
             "archive_mode": mode, "zip_posts": zip_posts}
@@ -1178,6 +1210,25 @@ def fetch_exhentai(cfg, ds, gallery: str, limit: int = 0, dry_run: bool = False,
     if not gid or not token:
         raise SystemExit("[fetch] exhentai 需要形如 https://exhentai.org/g/<gid>/<token>/ 的地址")
 
+    def _get_page(url: str):
+        """GET with token-bucket + 429/5xx retry (exhentai throttles aggressively)."""
+        last = None
+        for attempt in range(3):
+            try:
+                net.acquire_session(s, url)
+                r = s.get(url, timeout=60)
+                last = r
+                if r.status_code == 429:
+                    time.sleep(net.retry_after_seconds(r.headers.get("Retry-After")))
+                    continue
+                if r.status_code >= 500:
+                    time.sleep(1.0 + attempt)
+                    continue
+                return r
+            except Exception:
+                time.sleep(1.0 + attempt)
+        return last
+
     meta = s.post(EX_API, json={"method": "gdata", "gidlist": [[int(gid), token]], "namespace": 1},
                   timeout=60)
     if meta.status_code != 200:
@@ -1191,8 +1242,8 @@ def fetch_exhentai(cfg, ds, gallery: str, limit: int = 0, dry_run: bool = False,
     pageno = 0
     while True:
         url = f"https://exhentai.org/g/{gid}/{token}/?p={pageno}"
-        r = s.get(url, timeout=60)
-        if r.status_code != 200:
+        r = _get_page(url)
+        if r is None or r.status_code != 200:
             break
         found = re.findall(r'https://exhentai\.org/s/[0-9a-f]+/\d+-\d+', r.text)
         if not found:
@@ -1210,11 +1261,14 @@ def fetch_exhentai(cfg, ds, gallery: str, limit: int = 0, dry_run: bool = False,
     ok = fail = 0
     for idx, page in enumerate(pages, 1):
         progress_emit(idx, len(pages), "fetch")
-        r = s.get(page, timeout=60)
+        r = _get_page(page)
+        if r is None or r.status_code != 200:
+            rows.append({"source": "exhentai", "page_url": page, "status": "page-fetch-failed"})
+            fail += 1
+            continue
         img = re.search(r'<img id="img" src="([^"]+)"', r.text)
-        orig = re.search(r'<a href="([^"]+)">\s*Download original', r.text) or \
-            re.search(r'id="i3".*?<a href="([^"]+)"', r.text, re.S)
-        url = (orig.group(1) if orig else (img.group(1) if img else ""))
+        orig = re.search(r'<a href="([^"]+)">\s*Download original', r.text)
+        url = html.unescape(orig.group(1) if orig else (img.group(1) if img else ""))
         if not url:
             rows.append({"source": "exhentai", "page_url": page, "status": "no-image-url"})
             continue

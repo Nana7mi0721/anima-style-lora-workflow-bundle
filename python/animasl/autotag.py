@@ -31,6 +31,7 @@ from . import manifest
 from . import state as pstate
 from .curate import load_meta, load_rename_map, write_csv
 from .progress import emit as progress_emit
+from .wash import _SYMBOL_TAGS
 
 ML_DIR = Path(__file__).resolve().parent / "ml"
 TAGGER = ML_DIR / "tagger.py"
@@ -142,7 +143,10 @@ def _atomic_text(path: Path, text: str) -> None:
 
 def _caption_tag(tag: str) -> str:
     """Model tag (underscore form) -> training caption form (space form)."""
-    return re.sub(r"\s+", " ", str(tag).strip().replace("_", " ")).lower()
+    text = re.sub(r"\s+", " ", str(tag).strip()).lower()
+    if text in _SYMBOL_TAGS:
+        return text
+    return text.replace("_", " ")
 
 
 RATING_MAP = {
@@ -325,7 +329,7 @@ def cmd_autotag(ds, backend: str = "pixai-v1", general_thr: float = 0.35,
         general_n = char_n = 0
         dropped_counts: list[str] = []
         for category, tags in categories.items():
-            name = str(category)
+            name = str(category).strip().lower()
             if name in drop:
                 if tags:
                     dropped_counts.append(f"{name}:{len(tags)}")

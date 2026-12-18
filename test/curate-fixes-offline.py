@@ -18,10 +18,12 @@ import contextlib
 import csv
 import hashlib
 import io
+import json
 import os
 import shutil
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 try:                                   # 控制台可能是 GBK，中文断言输出别乱码
@@ -152,6 +154,20 @@ check(sorted(names_of(ds.root / "watermark")) == ["0005.png", "0006.png", "0007.
 check(ret["ranges"] == [{"bucket": "watermark", "count": 3, "first": 5, "last": 7}],
       "workSet 只报选中桶的区间")
 
+# ===== rename：00_raw -> images 默认编号撞上已有成品时必须拒绝 ==============
+print("\n-- rename：00_raw 目标重名保护 --")
+ds_rc = cfg.dataset("renameconflict")
+ds_rc.ensure_dirs()
+png(ds_rc.images_dir / "0001.png", (1, 1, 1))
+png(ds_rc.raw_dir / "a.png", (2, 2, 2))
+before_existing = md5(ds_rc.images_dir / "0001.png")
+msg = expect_exit(curate.cmd_rename, ds_rc, apply=True)
+check("覆盖" in msg and "start" in msg,
+      f"00_raw 重排撞上 images/ 已有编号时拒绝（{msg.splitlines()[0] if msg else '未拒绝'}）")
+check(md5(ds_rc.images_dir / "0001.png") == before_existing
+      and (ds_rc.raw_dir / "a.png").exists(),
+      "拒绝时已有成品与源图都没被动过")
+
 # ===== text：工作集优先 =====================================================
 print("\n-- text：默认工作集 = 图桶 --")
 textmod.TEXTDET = home / "missing-textdet.py"        # 离线钩子：没有 ML 脚本就直接返回
@@ -167,6 +183,32 @@ png(ds2.raw_dir / "r1.png", (90, 90, 90))
 png(ds2.raw_dir / "r2.png", (90, 90, 90))
 ret, out = run(textmod.cmd_text, ds2)
 check(ret.get("failed") == 2 and "2 张图" in out, "没有图桶时 text 退回 00_raw（老行为）")
+
+# ===== import：--move 时按目标文件取 mtime，侧车跟着移动 ====================
+print("\n-- import：--move 源文件与侧车 --")
+ds_imp = cfg.dataset("importmove")
+ds_imp.ensure_dirs()
+incoming = home / "incoming"
+incoming.mkdir()
+png(incoming / "pic.png", (7, 8, 9))
+(incoming / "pic.txt").write_text("1girl, solo", encoding="utf-8")
+ret, out = run(curate.cmd_import, ds_imp, str(incoming), move=True)
+check(ret["count"] == 1 and ret["sidecars"] == 1,
+      f"import --move 导入 1 图 + 1 侧车（{ret['count']}/{ret['sidecars']}）")
+check(not (incoming / "pic.png").exists() and not (incoming / "pic.txt").exists(),
+      "源图与侧车都已移走（不是复制）")
+check((ds_imp.raw_dir / "pic.png").exists() and (ds_imp.raw_dir / "pic.txt").exists(),
+      "目标目录有图与同名 txt")
+check(bool(ret["rows"][0].get("created_at")), "import --move 不因源文件消失而崩溃，created_at 正常")
+
+ds_no_unpack = cfg.dataset("nounpack")
+ds_no_unpack.ensure_dirs()
+zip_path = home / "pack.zip"
+with zipfile.ZipFile(zip_path, "w") as zf:
+    zf.writestr("inner.png", b"not-an-image")
+ret_nu, _ = run(curate.cmd_import, ds_no_unpack, str(zip_path), unpack=False)
+check(ret_nu["count"] == 0 and not list(ds_no_unpack.raw_dir.glob("*")),
+      "import unpack=False 不解压压缩包")
 
 bak = ds.pipe_dir / "orig_text"
 png(bak / "0001.png", (30, 30, 30))
@@ -244,6 +286,15 @@ check(not (ds.root / "clean" / "0001.png").exists(), "清理后两个桶里都�
 entries = {e.get("name"): e for e in state.load_user_deleted(ds)["entries"]}
 check(entries.get("0001.png", {}).get("bucket") == "clean",
       "user_deleted.json 记住了桶归属（undo 能搬回原桶）")
+png(ds.excluded_dir / "user" / "collision.png")
+png(ds.root / "clean" / "collision.png")
+ret_col, _out_col = run(curate.cmd_exclude, ds, names="collision", apply=True)
+entry_col = next(e for e in state.load_user_deleted(ds)["entries"]
+                 if e.get("name") == "collision.png")
+check(ret_col["moved"] == 1
+      and entry_col.get("archived", "").endswith("collision (2).png")
+      and Path(entry_col["archived"]).is_file(),
+      f"exclude 重名递增后缀后，user_deleted.json 记实际归档路径（{entry_col.get('archived')}）")
 missing_msg = expect_exit(curate.cmd_exclude, ds, names="@" + str(home / "nope-list.txt"))
 check("清单文件不存在" in missing_msg and "nope-list.txt" in missing_msg,
       "清单文件不存在时明确报错（列出试过的路径）")
@@ -347,10 +398,19 @@ dedup_ds = cfg.dataset("dedupcache")
 dedup_ds.ensure_dirs()
 png(dedup_ds.raw_dir / "x1.png", (10, 20, 30))
 shutil.copyfile(dedup_ds.raw_dir / "x1.png", dedup_ds.raw_dir / "x2.png")
+dedup_ds.pipe_dir.mkdir(parents=True, exist_ok=True)
+(dedup_ds.pipe_dir / "raw_posts.jsonl").write_text(
+    json.dumps({"filename": "x2.png", "source": "test", "tags": ["solo"]}) + "\n",
+    encoding="utf-8",
+)
 png(dedup_ds.raw_dir / "y.png", (210, 20, 30))
 ret, out = run(curate.cmd_dedup, dedup_ds)
 check(ret["exact_groups"] == 1 and ret["dropped"] == 1,
       f"dedup 基本结论不变（exact=1, dropped=1；实际 {ret}）")
+with open(dedup_ds.pipe_dir / "dedup_report.csv", encoding="utf-8", newline="") as fh:
+    dedup_rows = list(csv.DictReader(fh))
+check(dedup_rows and dedup_rows[0]["keep"] == "x2.png",
+      f"精确重复按 rank 选有图源标签的 x2.png 为留存者（{dedup_rows[0]['keep'] if dedup_rows else '无'}）")
 
 orig_stream = curate._stream_md5
 orig_fp = curate._fingerprint_full

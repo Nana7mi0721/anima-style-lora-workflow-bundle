@@ -131,6 +131,10 @@ def move_excluded(ds, files: list[tuple[Path, str, dict]]) -> int:
         dest_dir = ds.excluded_dir / reason
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / path.name
+        n = 2
+        while dest.exists():
+            dest = dest_dir / f"{path.stem} ({n}){path.suffix}"
+            n += 1
         try:
             shutil.move(str(path), str(dest))
         except Exception as exc:  # pragma: no cover
@@ -139,10 +143,13 @@ def move_excluded(ds, files: list[tuple[Path, str, dict]]) -> int:
         side = path.with_suffix(".txt")
         if side.exists():
             try:
-                shutil.move(str(side), str(dest_dir / side.name))
+                side_dest = dest.with_suffix(".txt")
+                shutil.move(str(side), str(side_dest))
             except Exception:
                 pass
-        entries.append({"original": path.name, "new_name": "", "post_id": extra.get("post_id", ""),
+        extra["_dest"] = str(dest)
+        entries.append({"original": path.name, "new_name": dest.name,
+                        "post_id": extra.get("post_id", ""),
                         "source": extra.get("source", ""), "reason": reason,
                         "rule": extra.get("rule", ""), "detail": extra.get("detail", ""),
                         "decided_by": extra.get("decided_by", "rule")})
@@ -249,16 +256,17 @@ def cmd_import(ds, src: str, unpack: bool = True, move: bool = False,
     collect(src_path)
 
     # unpack archives into staging first
-    archives = [p for p in items if p.suffix.lower() in ARCHIVE_EXTS]
-    for arc in archives:
-        target = staging / arc.stem
-        print(f"  unpack {arc.name} -> {target}")
-        if not dry_run:
-            target.mkdir(parents=True, exist_ok=True)
-            unpack_archive(arc, target)
-            for child in target.rglob("*"):
-                if child.is_file():
-                    items.append(child)
+    if unpack:
+        archives = [p for p in items if p.suffix.lower() in ARCHIVE_EXTS]
+        for arc in archives:
+            target = staging / arc.stem
+            print(f"  unpack {arc.name} -> {target}")
+            if not dry_run:
+                target.mkdir(parents=True, exist_ok=True)
+                unpack_archive(arc, target)
+                for child in target.rglob("*"):
+                    if child.is_file():
+                        items.append(child)
 
     images = [p for p in items if p.suffix.lower() in IMG_EXTS]
     # 同名 .txt 是 caption 侧车（人工或别的打标工具写的），必须跟着图一起搬：
@@ -310,12 +318,15 @@ def cmd_import(ds, src: str, unpack: bool = True, move: bool = False,
             info = probe_image(dest)
             entry.update({"status": "ok" if not info["error"] else "unreadable",
                           "width": info["width"], "height": info["height"],
-                          "created_at": time.strftime("%Y-%m-%d", time.localtime(p.stat().st_mtime))})
+                          "created_at": time.strftime("%Y-%m-%d", time.localtime(dest.stat().st_mtime))})
             copied += 1
             side = p.with_suffix(".txt")
             if side.exists():
                 try:
-                    shutil.copy2(side, dest.with_suffix(".txt"))
+                    if move:
+                        shutil.move(str(side), str(dest.with_suffix(".txt")))
+                    else:
+                        shutil.copy2(side, dest.with_suffix(".txt"))
                     side_copied += 1
                     entry["sidecar"] = "txt"
                 except Exception as exc:
@@ -497,6 +508,14 @@ def _fingerprint_full(path: Path):
         return phash, small, aspect, None, None
 
 
+def _keep_rank(meta: dict, path: Path) -> tuple[int, int, float]:
+    """Which duplicate to keep: booru tags > pixel area > file size."""
+    m = meta.get(path.name, {})
+    return (1 if (m.get("tags") or []) else 0,
+            int(m.get("width") or 0) * int(m.get("height") or 0),
+            path.stat().st_size)
+
+
 def _dedup_features(ds, files: list[Path]):
     """MD5 + fingerprint for *files*, reusing unchanged cache rows.
 
@@ -505,6 +524,7 @@ def _dedup_features(ds, files: list[Path]):
     """
     cache = ImageCache(ds)
     try:
+        meta = load_meta(ds)
         records = cache.many(files)
         md5_by_path: dict[Path, str] = {}
         missing_md5: list[Path] = []
@@ -534,7 +554,7 @@ def _dedup_features(ds, files: list[Path]):
         by_md5: dict[str, list[Path]] = {}
         for path in files:
             by_md5.setdefault(md5_by_path[path], []).append(path)
-        winners = [v[0] for v in by_md5.values()]
+        winners = [max(v, key=lambda p: _keep_rank(meta, p)) for v in by_md5.values()]
 
         fp_records = cache.many(winners)
         fps: dict[Path, tuple] = {}
@@ -663,14 +683,6 @@ def cmd_dedup(ds, phash_distance: int = 4, ssim_threshold: float = 0.995,
     #    而**有 booru 标签的**是另一张小的。按「面积 > 体积」选会把标签一起扔掉——
     #    那次 10 组里 9 组丢了 A 源，只能事后手写脚本搬回来救回 6 张。
     #    所以排序第一键是「这文件有没有图源标签」，没标签的大图不能盖掉有标签的小图。
-    def has_tags(p: Path) -> bool:
-        return bool((meta.get(p.name) or {}).get("tags"))
-
-    def rank(p: Path) -> tuple[int, int, float]:
-        m = meta.get(p.name, {})
-        return (1 if has_tags(p) else 0,
-                int(m.get("width") or 0) * int(m.get("height") or 0), p.stat().st_size)
-
     rows: list[dict] = []
     dropped: list[Path] = []
     gid = 0
@@ -679,14 +691,14 @@ def cmd_dedup(ds, phash_distance: int = 4, ssim_threshold: float = 0.995,
     def emit(group: list[Path], kind: str) -> None:
         nonlocal gid
         gid += 1
-        keep = max(group, key=rank)
+        keep = max(group, key=lambda p: _keep_rank(meta, p))
         base = set((meta.get(keep.name) or {}).get("tags") or [])
         # 被丢掉那几张的图源标签并到留下来的那张名下，A 源不随文件一起消失
         pool = set(base)
         for p in group:
             pool |= set((meta.get(p.name) or {}).get("tags") or [])
         if pool - base:
-            merge_plan[keep.name] = pool
+            merge_plan.setdefault(keep.name, set()).update(pool)
         for p in group:
             if p is keep:
                 continue
@@ -799,8 +811,8 @@ def cmd_screen(ds, rules: dict | None = None, apply: bool = False,
     for index, f in enumerate(files, 1):
         m = meta.get(f.name, {})
         info = probe_image(f)
-        w = int(m.get("width") or info["width"] or 0)
-        h = int(m.get("height") or info["height"] or 0)
+        w = int(info["width"] or m.get("width") or 0)
+        h = int(info["height"] or m.get("height") or 0)
         size = info["bytes"]
         reasons: list[str] = []
         notes: list[str] = []
@@ -1214,18 +1226,27 @@ def cmd_exclude(ds, names="", reason: str = "user", apply: bool = False,
         dest = (ds.excluded_dir / (reason or "user")) / hit.name
         if apply:
             moves.append((hit, reason or "user",
-                          {"rule": "user-exclude", "detail": note, "decided_by": "user"}))
-            state.note_user_deleted(ds, hit.name, archived=str(dest), reason=reason or "user",
-                                    old_names=(st.get(hit.name).get("old_names") or []), note=note,
-                                    bucket=bucket)
-            st.record(hit.name, bucket=bucket, user_deleted_at=state.now(),
-                      history={"what": "user-excluded", "reason": reason or "user"})
-            rows.append({"file": hit.name, "action": "exclude", "status": f"已移到 {dest}"})
+                          {"rule": "user-exclude", "detail": note, "decided_by": "user",
+                           "_bucket": bucket, "_dest": str(dest)}))
+            rows.append({"file": hit.name, "action": "exclude", "status": f"待移到 {dest}"})
         else:
             rows.append({"file": hit.name, "action": "exclude",
                          "status": f"会从 {bucket or '?'} 移到 {dest}"})
     moved = move_excluded(ds, moves) if moves else 0
     if apply:
+        row_by_name = {r["file"]: r for r in rows}
+        for path, move_reason, extra in moves:
+            if path.exists():                 # 搬失败：不写手删清单/状态，免得文件还在却被当已删除
+                continue
+            state.note_user_deleted(
+                ds, path.name, archived=extra.get("_dest", ""), reason=move_reason or "user",
+                old_names=(st.get(path.name).get("old_names") or []), note=note,
+                bucket=extra.get("_bucket") or "")
+            st.record(path.name, bucket=extra.get("_bucket") or "", user_deleted_at=state.now(),
+                      history={"what": "user-excluded", "reason": move_reason or "user"})
+            row = row_by_name.get(path.name)
+            if row is not None:
+                row["status"] = f"已移到 {extra.get('_dest') or ''}"
         st.save()
     for row in rows:
         print(f"  {row['file']}  {row['status']}")
@@ -1427,6 +1448,25 @@ def cmd_rename(ds, start: int = 1, digits: int = 4, apply: bool = False,
             plan.append((f, ds.images_dir / new_name))
         ranges.append({"bucket": "images", "count": len(files), "first": start,
                        "last": start + len(files) - 1})
+        # 默认 start=1 很容易撞上 images/ 里上一批已编号的成品；直接改名会静默覆盖。
+        existing_names = set()
+        existing_stems = set()
+        if ds.images_dir.is_dir():
+            for item in ds.images_dir.iterdir():
+                if item.is_file():
+                    existing_names.add(item.name.lower())
+                    existing_stems.add(item.stem.lower())
+        clashes = []
+        for src, dest in plan:
+            if src.resolve() == dest.resolve():
+                continue
+            if dest.name.lower() in existing_names or dest.stem.lower() in existing_stems:
+                clashes.append(dest.name)
+        if clashes:
+            raise SystemExit(
+                "[rename] 编号会覆盖 images/ 里已有的文件：" + ", ".join(clashes[:8])
+                + (" …" if len(clashes) > 8 else "") + "\n"
+                "         换一个 --start 避开这些编号（例如从现有最大编号+1 开始）。")
     else:
         n = start
         for name, base in buckets:

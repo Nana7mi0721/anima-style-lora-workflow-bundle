@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import threading
 import time
+import csv
 from pathlib import Path
 
 from . import config as cfgmod
@@ -264,6 +265,22 @@ def cmd_text_rollback(ds, names: str = "", apply: bool = False, work_set=None) -
             shutil.copy2(bak, target)
 
     if apply:
+        # 回滚也要让 text_report.csv 反映现状：`patched` 是下游 wash 判断
+        # “水印已经没了”的依据，恢复原图后必须清零，否则会把真实水印标签剥掉。
+        report = ds.pipe_dir / "text_report.csv"
+        if report.is_file():
+            with open(report, encoding="utf-8", newline="") as fh:
+                report_rows = list(csv.DictReader(fh))
+            restored_stems = {target.stem for _bak, target in todo}
+            changed = 0
+            for row in report_rows:
+                if Path(str(row.get("file") or "")).stem not in restored_stems:
+                    continue
+                if str(row.get("patched") or "").strip().lower() in ("1", "true", "yes"):
+                    row["patched"] = "0"
+                    changed += 1
+            if changed:
+                write_csv(report, report_rows)
         mf = manifest.load(ds)
         mf.invalidate_from("wash")
         mf.save()
@@ -379,8 +396,32 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
     for rid, (f, _info, _m) in files_by_id.items():
         mask_path = masks_dir / f"{f.stem}.mask.png"
         if inpaint_only and mask_path.exists():
-            row_by_id[rid]["notes"] = "mask-only"
-            row_by_id[rid]["decision"] = "patch"
+            row = row_by_id[rid]
+            try:
+                import numpy as np
+                from PIL import Image
+
+                with Image.open(mask_path) as mask:
+                    arr = np.asarray(mask.convert("L"), dtype=np.uint8)
+                ratio = float((arr > 0).mean())
+            except Exception as exc:
+                row["notes"] = "mask-read-failed:" + str(exc)[:120]
+                failed += 1
+                continue
+            row["text_area_ratio"] = f"{ratio:.4f}"
+            if ratio <= 0:
+                row["notes"] = "mask-empty"
+                row["decision"] = "keep"
+            elif ratio > drop:
+                row["notes"] = "mask-overdrop"
+                row["decision"] = "drop"
+            elif ratio >= patch_min:
+                row["notes"] = "mask-only"
+                row["decision"] = "patch"
+            else:
+                row["notes"] = "small-text(未达修补阈值)"
+                row["decision"] = "keep"
+                small += 1
         else:
             detect_ids.append(rid)
 
@@ -452,26 +493,38 @@ def cmd_text(ds, apply: bool = False, rules_over: dict | None = None, dilate: in
             from PIL import Image
 
             loss_masks_dir.mkdir(parents=True, exist_ok=True)
-            for _rid, (f, _info, _m) in files_by_id.items():
-                mask_path = masks_dir / f"{f.stem}.mask.png"
-                if mask_path.exists():
-                    with Image.open(mask_path) as mask:
-                        arr = 255 - np.asarray(mask.convert("L"), dtype=np.uint8)
-                else:
-                    # 没有检测到文字的图也必须有一张同尺寸全白掩膜；
-                    # 否则 makecfg 的 conditioning_data_dir 会让训练器缺图。
-                    with Image.open(f) as image:
-                        width, height = image.size
-                    arr = np.full((height, width), 255, dtype=np.uint8)
-                dest = loss_masks_dir / f"{f.stem}.png"
-                tmp = dest.with_name(f".{dest.stem}.tmp.png")
-                Image.fromarray(arr, mode="L").save(tmp, format="PNG", optimize=True)
-                tmp.replace(dest)
-                exported += 1
+        except Exception as exc:
+            failed += sum(1 for rid in files_by_id
+                          if "detect-failed:" not in str((row_by_id.get(rid) or {}).get("notes") or ""))
+            print(f"[text] ! masks_loss 导出失败：{type(exc).__name__}: {exc}")
+        else:
+            for rid, (f, _info, _m) in files_by_id.items():
+                row = row_by_id.get(rid) or {}
+                if "detect-failed:" in str(row.get("notes") or ""):
+                    continue
+                try:
+                    mask_path = masks_dir / f"{f.stem}.mask.png"
+                    if mask_path.exists():
+                        with Image.open(mask_path) as mask:
+                            arr = 255 - np.asarray(mask.convert("L"), dtype=np.uint8)
+                    else:
+                        # 没有检测到文字的图也必须有一张同尺寸全白掩膜；
+                        # 否则 makecfg 的 conditioning_data_dir 会让训练器缺图。
+                        with Image.open(f) as image:
+                            width, height = image.size
+                        arr = np.full((height, width), 255, dtype=np.uint8)
+                    dest = loss_masks_dir / f"{f.stem}.png"
+                    tmp = dest.with_name(f".{dest.stem}.tmp.png")
+                    Image.fromarray(arr, mode="L").save(tmp, format="PNG", optimize=True)
+                    tmp.replace(dest)
+                    exported += 1
+                except Exception as exc:
+                    failed += 1
+                    row["notes"] = (str(row.get("notes") or "")
+                                    + f"|loss-mask-failed:{type(exc).__name__}:{str(exc)[:100]}").strip("|")
+                    print(f"[text] masks_loss {f.name} 导出失败：{type(exc).__name__}: {exc}")
             print(f"[text] masks_loss 导出 {exported} 张 -> {loss_masks_dir}"
                   "（255=正常 loss，0=屏蔽文字区域）")
-        except Exception as exc:
-            print(f"[text] ! masks_loss 导出失败：{type(exc).__name__}: {exc}")
 
     # ---- Stage B: inpaint every patch candidate in ONE process -------------
     if apply and not detect_only and not export_loss_masks:

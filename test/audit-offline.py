@@ -259,6 +259,45 @@ def main() -> int:
         fail_summary = Path(fail_result["summary"]).read_text(encoding="utf-8")
         check("NAN_INF" in fail_summary and "硬门禁 FAIL" in fail_summary,
               "audit_summary.md 写出硬门禁 FAIL 详情")
+        check("优先送验图" not in fail_summary,
+              "FAIL 档位不进入 A/B 推荐")
+        check(fail_rows[0].get("norm_ratio", "") == "",
+              "单档输入不计算 norm_ratio")
+
+        print("\n[WO-24 排序、E1 与空层]")
+        order_dir = tmp / "order"
+        save(order_dir / "asabu202_style_lora.safetensors", normal)
+        save(order_dir / "demo-00000300.safetensors", normal)
+        order_result = audit.cmd_audit(ds, weights=str(order_dir))
+        with open(order_result["report"], encoding="utf-8", newline="") as fh:
+            order_rows = list(csv.DictReader(fh))
+        check(order_rows[0]["checkpoint"] == "demo-00000300.safetensors"
+              and audit._step_of(Path("asabu202_style_lora.safetensors")) is None,
+              "步数只取尾部后缀，asabu202 不会误排到 step00000300 之前")
+
+        rank32 = {
+            "lora_unet_blocks_0_self_attn_q_proj.lora_down.weight":
+                np.eye(32, dtype=np.float32),
+            "lora_unet_blocks_0_self_attn_q_proj.lora_up.weight":
+                np.diag(np.array([2.0] + [1.0] * 31, dtype=np.float32)),
+            "lora_unet_blocks_0_self_attn_q_proj.alpha": np.array(32.0, dtype=np.float32),
+        }
+        rank32_layers, _, _, _ = audit._layer_info(rank32)
+        rank32_info = rank32_layers["lora_unet_blocks_0_self_attn_q_proj"]
+        check(abs(rank32_info["e1"] - (4.0 / 35.0)) < 1e-6,
+              f"Rank 32/E1 按奇异值平方能量占比计算（实际 {rank32_info['e1']:.6f}）")
+
+        empty_path = weights / "empty_layers.safetensors"
+        save_file({"unrelated": np.zeros((1,), dtype=np.float32)}, str(empty_path))
+        empty_scan = audit._scan_checkpoint(empty_path)
+        check(empty_scan["verdict"] == "FAIL"
+              and "NO_VALID_LORA_LAYERS" in empty_scan["fails"],
+              f"没有成对 LoRA 层时硬门禁 FAIL（{empty_scan['fails']}）")
+
+        matrix_char = audit.build_eval_matrix("demo", "@demo", "character")
+        check(all(any(lo["name"] == "demo_lora" for lo in item["loras"])
+                  for item in matrix_char["items"]),
+              "非 style 类型验图矩阵按 makecfg 规则命名 <name>_lora")
 
         print(f"\n[audit-offline] {checks - len(errors)}/{checks} 项通过")
         if errors:

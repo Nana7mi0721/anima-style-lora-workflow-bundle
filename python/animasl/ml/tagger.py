@@ -30,9 +30,11 @@ batch continues; ``torch.cuda.empty_cache()`` is called before the next image.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
+import traceback
 import time
 import warnings
 from pathlib import Path
@@ -359,9 +361,11 @@ def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
 
-def _onnx_providers() -> list[str]:
+def _onnx_providers(device: str = "") -> list[str]:
     import onnxruntime as ort
 
+    if str(device).strip().lower() == "cpu":
+        return ["CPUExecutionProvider"]
     available = set(ort.get_available_providers())
     providers = []
     if "CUDAExecutionProvider" in available:
@@ -401,7 +405,7 @@ class CamieBackend:
         idx_to_tag = mapping.get("idx_to_tag") or {}
         self.tags = [str(idx_to_tag.get(str(i), f"unknown_{i}")) for i in range(total)]
         self.tag_to_category = mapping.get("tag_to_category") or {}
-        providers = _onnx_providers()
+        providers = _onnx_providers(device)
         _log(f"[model] loading Camie v2 ONNX {self.onnx_path.name} "
              f"(device={device}, providers={providers})")
         self.session = ort.InferenceSession(str(self.onnx_path), providers=providers)
@@ -471,10 +475,13 @@ class PixaiOnnxBackend:
             raise FileNotFoundError(f"no tags.json or config.json under {model_dir}")
         self.tags_split = [(category, count)
                            for category, count, _offset in self._splits]
-        providers = _onnx_providers()
+        providers = _onnx_providers(device)
         _log(f"[model] loading PixAI ONNX {self.onnx_path.name} "
              f"(device={device}, providers={providers})")
         self.session = ort.InferenceSession(str(self.onnx_path), providers=providers)
+        input_type = str(self.session.get_inputs()[0].type or "").lower()
+        self.input_dtype = np.float16 if "float16" in input_type else np.float32
+        _log(f"[model] ONNX input dtype = {self.input_dtype.__name__}")
 
     def _preprocess(self, image: Image.Image):
         import numpy as np
@@ -484,7 +491,7 @@ class PixaiOnnxBackend:
         canvas.paste(resized, (left, top))
         arr = np.asarray(canvas).astype("float32") / 255.0
         arr = (arr - 0.5) / 0.5
-        return np.transpose(arr, (2, 0, 1))[None, ...].astype("float32")
+        return np.transpose(arr, (2, 0, 1))[None, ...].astype(self.input_dtype)
 
     def tag(self, image: Image.Image, thresholds: dict) -> dict:
         import numpy as np
@@ -535,7 +542,10 @@ def _is_oom(exc: BaseException) -> bool:
     return "outofmemory" in name or "out of memory" in str(exc).lower()
 
 
-def _clear_cuda_cache() -> None:
+def _clear_cuda_cache(exc: BaseException | None = None) -> None:
+    if exc is not None and exc.__traceback__ is not None:
+        traceback.clear_frames(exc.__traceback__)
+    gc.collect()
     try:
         import torch
 
@@ -597,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
             ok += 1
         except Exception as exc:
             if _is_oom(exc):
-                _clear_cuda_cache()
+                _clear_cuda_cache(exc)
                 record.update({"status": "oom",
                                "error": f"{type(exc).__name__}: {str(exc)[:200]}",
                                "seconds": round(time.time() - t0, 2)})

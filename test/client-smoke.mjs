@@ -299,7 +299,11 @@ const keyRow = findRow(view, 'danbooru_api_key')
 check('渲染出凭据分组（danbooru_api_key 行）', Boolean(keyRow), keyRow ? '' : '未渲染出该行')
 const keyInput = collect(keyRow, (item) => item.type === 'input')[0]
 check('密钥默认是密码框', Boolean(keyInput) && keyInput.props.type === 'password', JSON.stringify(keyInput && keyInput.props.type))
-check('密钥回显脱敏占位而不是明文', keyInput?.props?.value === '****-key', JSON.stringify(keyInput && keyInput.props.value))
+check(
+  '密钥输入框留空，只在 placeholder 展示脱敏占位',
+  keyInput?.props?.value === '' && keyInput?.props?.placeholder === '****-key',
+  JSON.stringify(keyInput && { value: keyInput.props.value, placeholder: keyInput.props.placeholder }),
+)
 const eye = collect(keyRow, (item) => item.type === 'button' && String(item.props.className).includes('asl-eye'))[0]
 check('有显示/隐藏开关', Boolean(eye))
 eye.props.onClick()

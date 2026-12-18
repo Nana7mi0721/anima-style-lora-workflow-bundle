@@ -45,7 +45,7 @@ KINDS = {
                "lr": 1e-4, "lr_high": 1e-4, "exposure": (10, 25)},
     "scene": {"name": "场景", "rank_band": {32: (5e-5, 1e-4), 64: (3e-5, 8e-5)},
               "lr": 5e-5, "lr_high": 8e-5, "exposure": (10, 30)},
-    "clothing": {"name": "服装", "rank_band": {16: (8e-5, 1.5e-4), 32: (5e-5, 1e-4)},
+    "clothing": {"name": "服装", "rank_band": {16: (5e-5, 1.5e-4), 32: (5e-5, 1e-4)},
                  "lr": 7e-5, "lr_high": 7e-5, "exposure": (10, 25)},
 }
 
@@ -219,14 +219,17 @@ def collect_subsets(ds, subdirs: list[str] | None, base: Path | None = None,
                     phash_distance: int = 4) -> list[dict]:
     """[{name, path, count}] -- only directories that actually exist and hold images."""
     base = base or ds.root
+    skip = {"thumbs", "masks", "orig_text"}
     if subdirs:
         out = []
         for spec in subdirs:
             name = spec.split(":")[0]
+            if name.lower() in skip:
+                continue
             path = base / name
             out.append({"name": name, "path": path,
                         "count": len([p for p in path.iterdir()
-                                      if p.suffix.lower() in curate.IMG_EXTS])
+                                      if p.is_file() and p.suffix.lower() in curate.IMG_EXTS])
                         if path.exists() else 0})
         return out
     out = []
@@ -234,8 +237,9 @@ def collect_subsets(ds, subdirs: list[str] | None, base: Path | None = None,
         # 00_raw 是下载暂存区（`rename` 会把图搬进图桶），两边都数会凭空翻倍。
         # 图桶统一走 ds.bucket_dirs()：跳过 `_`/`.` 前缀、thumbs、masks，且要求真的含图。
         if p.is_dir() and not p.name.startswith(("_", ".")) and \
-                p.name not in ("meta", "00_raw", "masks_loss"):
-            n = len([f for f in p.iterdir() if f.suffix.lower() in curate.IMG_EXTS])
+                p.name.lower() not in skip and p.name not in ("meta", "00_raw", "masks_loss"):
+            n = len([f for f in p.iterdir()
+                     if f.is_file() and f.suffix.lower() in curate.IMG_EXTS])
             if n:
                 out.append({"name": p.name, "path": p, "count": n})
     if len(out) > 1 and dedup_mode != "none":
@@ -337,7 +341,7 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
             f"[makecfg] bucket 分辨率参数非法：min={min_bres}, max={max_bres}, steps={step_bres}"
         )
 
-    rk = int(dim) if dim else rank_for(kind, total)
+    rk = int(dim) if dim else rank_for(kind, n_eff)
     if alpha and int(alpha) > 0:
         alpha_val = int(alpha)
     elif kind == "style" and alpha_mode == "half":
@@ -474,7 +478,8 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
         max_train_steps = int(total_steps)
 
     # 学习率：style 走 BS_eff 阻尼幂律；显式 --lr 一律照用（并做区间校验）。
-    if lr is not None and float(lr) > 0:
+    explicit_lr = lr is not None and float(lr) > 0
+    if explicit_lr:
         lr_use = float(lr)
         lr_note = "显式指定"
     elif kind == "style":
@@ -499,15 +504,20 @@ def plan(ds, subsets: list[dict], kind: str = "style", trigger: str = "",
     warn = ""
     if band:
         lo, hi = band
+        if optimizer == "came":
+            lo = lo * 0.65
         if not (lo <= lr_use <= hi):
-            # 真实使用里这条被静默收紧成区间下限（5e-05 -> 8e-05），用户根本没看见。
-            # 现在改成报错：要么按区间取值，要么显式 --allow-out-of-band 说明你知道自己在干什么。
-            if not allow_out_of_band:
+            # 自动推算的 LR 越界只告警：这是算法输出，不是用户输入，直接退出会让
+            # 合法数据集（如 clothing<100 或 style+came）无法生成配置。只有用户
+            # 显式 --lr 越界才拦下来，要求确认或 --allow-out-of-band。
+            if explicit_lr and not allow_out_of_band:
                 raise SystemExit(
                     f"[makecfg] LR {lr_use:g} 不在 Rank {rk}（{k['name']}）的建议区间 {lo:g}~{hi:g}。\n"
                     f"          直接用区间内的值（如 {lo:g}~{hi:g}，或按类型默认 {k['lr']:g}），\n"
                     f"          或加 --allow-out-of-band 明确表示「我知道，照写」。")
             warn = (f"LR {lr_use:g} 超出 Rank {rk} 的建议区间 {lo:g}~{hi:g}"
+                    f"（自动推算值，未改动）" if not explicit_lr else
+                    f"LR {lr_use:g} 超出 Rank {rk} 的建议区间 {lo:g}~{hi:g}"
                     f"（--allow-out-of-band 已放行，未改动）")
 
     # 有效预算 U_eff：eta · (alpha/r) · S · sqrt(r·BS_eff)
@@ -577,14 +587,15 @@ def _subset_mask_status(p: dict, subset: dict) -> tuple[list[Path], list[Path]]:
 
 
 def _masked_loss_active(p: dict) -> bool:
-    """masked_loss is only effective when at least one subset has full mask coverage."""
+    """masked_loss is only effective when every subset has full mask coverage."""
     if "masked_loss_active" in p:
         return bool(p["masked_loss_active"])
     active = False
-    if p.get("masked_loss"):
-        active = any(images and not missing
+    subsets = p.get("subsets") or []
+    if p.get("masked_loss") and subsets:
+        active = all(images and not missing
                      for images, missing in
-                     (_subset_mask_status(p, s) for s in p.get("subsets", [])))
+                     (_subset_mask_status(p, s) for s in subsets))
     p["masked_loss_active"] = active
     return active
 
@@ -643,7 +654,7 @@ llm_adapter_lr = 0
 optimizer_type = "{p.get('optimizer_type') or 'AdamW8bit'}"
 optimizer_args = [{opt_args}]
 lr_scheduler = "{p.get('scheduler') or 'constant_with_warmup'}"
-lr_warmup_steps = {min(100, max(20, int(round(p['total_steps'] * 0.05))))}
+lr_warmup_steps = {max(0, min(int(p['total_steps']), 100, max(20, int(round(p['total_steps'] * 0.05)))))}
 max_grad_norm = 1.0
 mixed_precision = "bf16"
 gradient_checkpointing = true
@@ -710,22 +721,20 @@ def _toml_dataset(p: dict, cfg_dir: Path, name: str) -> str:
             f'image_dir = "{s["path"].as_posix()}"',
             f'num_repeats = {p["repeats"].get(s["name"], 1)}',
         ]
-        if p.get("masked_loss"):
+        if _masked_loss_active(p):
             images, missing = _subset_mask_status(p, s)
             if images and not missing:
                 masks_root = Path(p.get("masks_loss_dir") or "")
                 lines.append(f'conditioning_data_dir = "{masks_root.as_posix()}"')
-            elif missing:
-                print(f"[makecfg] ! masks_loss 缺少 {len(missing)}/{len(images)} 张"
-                      f"（{s['name']}），本次不写 conditioning_data_dir")
     return "\n".join(lines) + "\n"
 
 
 def _bat(p: dict, paths: dict, cfg_dir: Path, name: str) -> str:
+    venv_activate = str(paths["venv_activate"]).replace("/", "\\")
     return f"""@echo off
 rem generated by animasl -- {name} ({p['kind_name']}, {p['count']} images)
 cd /d "%~dp0"
-call "{paths['venv_activate']}"
+call "{venv_activate}"
 set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 python "{paths['trainer_py']}" --config_file "{cfg_dir.as_posix()}/{name}_lora_stage1.toml"
 pause
@@ -738,6 +747,7 @@ def _resume_bat(p: dict, paths: dict, cfg_dir: Path, name: str) -> str:
     真实使用里踩的两个坑：① 没开 save_state，中断后只能从权重重启，丢了优化器动量；
     ② 续训不改 --output_name，新的 checkpoint 与旧的 epoch-1 权重同名，直接盖掉。
     """
+    venv_activate = str(paths["venv_activate"]).replace("/", "\\")
     out_name = f"{name}_style_lora" if p["kind"] == "style" else f"{name}_lora"
     resume_length = (f"--max_train_steps {p['max_train_steps']}"
                      if p.get("train_mode") == "steps"
@@ -757,7 +767,7 @@ rem
 rem 注意：{length_note}；
 rem       不改 --output_name 的话，新的 -000001 会把旧 checkpoint 覆盖掉，这里已经改了。
 cd /d "%~dp0"
-call "{paths['venv_activate']}"
+call "{venv_activate}"
 set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 python "{paths['trainer_py']}" --config_file "{cfg_dir.as_posix()}/{name}_lora_stage1.toml" ^
   --resume "<state-XXXXXX.pt>" ^
@@ -814,7 +824,7 @@ def _rationale(p: dict, name: str, cfg_dir: Path) -> str:
 {warn}{rep_warn}{note}
 ## 生成后的检查清单
 
-- [ ] 每张 caption 都有触发词且在首位（`protect/` 保护切片除外；`anima_wash --trigger`）
+- [ ] 每张 caption 都有触发词且在首位（`protect/` 保护切片除外；`anima_stage(stage:"wash", trigger:"@xxx")`）
 - [ ] 固有属性（发色/瞳色/标志特征）描述一致
 - [ ] 变化因素（服装/姿势/场景/镜头）逐张写出
 - [ ] 没有质量词/审美词堆砌
@@ -1122,7 +1132,8 @@ def _families_repeats(ds, subsets: list[dict]):
     path = ds.pipe_dir / "families.json"
     if not path.exists():
         return None, ""
-    names = [s["name"] for s in subsets]
+    protect_names = _protected_names(ds)
+    names = [s["name"] for s in subsets if s["name"].lower() not in protect_names]
     if not names or not any(_diff_k(n) is not None for n in names):
         return None, ""
     try:
@@ -1211,6 +1222,14 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
     if masked_loss and mask_count == 0:
         print(f"[makecfg] ! --masked-loss 已开启，但 {masks_dir} 里没有 PNG 掩膜；"
               "训练器可能因缺 conditioning 图报错")
+    elif masked_loss and not _masked_loss_active(p):
+        gaps = []
+        for subset in p.get("subsets", []):
+            images, missing = _subset_mask_status(p, subset)
+            if images and missing:
+                gaps.append(f"{subset['name']} 缺 {len(missing)}/{len(images)}")
+        print("[makecfg] ! masks_loss 未覆盖全部 subset，本次全局关闭 masked_loss："
+              + "；".join(gaps))
     elif not masked_loss and mask_count:
         print(f"[makecfg] ℹ️ 检测到 {mask_count} 张 masks_loss 掩膜；"
               "要启用损失遮罩请加 --masked-loss")
@@ -1226,7 +1245,7 @@ def cmd_makecfg(ds, name: str | None = None, trigger: str = "", kind: str = "sty
         "vae": (models / "vae" / "qwen_image_vae.safetensors").as_posix(),
         "output_dir": (Path(cfg.output_dir) / f"{name}_lora").as_posix(),
         "trainer_py": (Path(cfg.trainer_dir) / "anima_train_network.py").as_posix(),
-        "venv_activate": (Path(cfg.trainer_dir) / "venv" / "Scripts" / "Activate.bat").as_posix(),
+        "venv_activate": str(Path(cfg.trainer_dir) / "venv" / "Scripts" / "Activate.bat").replace("/", "\\"),
     }
     for key in ("dit", "qwen3", "vae"):
         if not Path(paths[key]).exists():

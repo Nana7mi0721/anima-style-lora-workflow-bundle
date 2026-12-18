@@ -27,6 +27,16 @@ if (-not (Test-Path -LiteralPath $Source -PathType Container)) {
   throw "源目录不存在：$Source"
 }
 $src = (Resolve-Path -LiteralPath $Source).Path.TrimEnd('\')
+$sourceItem = Get-Item -LiteralPath $Source -Force
+if ($sourceItem.LinkType) {
+  throw "源目录已经是链接（$($sourceItem.LinkType)）：$Source —— 不需要再次迁移"
+}
+
+$sourceRoot = [System.IO.Path]::GetPathRoot($src)
+$targetRoot = [System.IO.Path]::GetPathRoot($Target)
+if (-not $Copy -and $sourceRoot -ne $targetRoot) {
+  Write-Host "提示：源与目标不在同一磁盘（$sourceRoot -> $targetRoot），Move-Item 会退化为复制+删除，耗时较长；建议改用 -Copy 保留旧目录。"
+}
 
 if (Test-Path -LiteralPath $Target) {
   $targetItem = Get-Item -LiteralPath $Target -Force
@@ -61,7 +71,8 @@ if (-not $Copy) {
   }
 } else {
   if ($PSCmdlet.ShouldProcess($Source, "复制到 $Target")) {
-    Copy-Item -LiteralPath (Join-Path $Source '*') -Destination $Target -Recurse -Force
+    # LiteralPath 不展开通配符；必须用 Get-ChildItem 枚举后再管道复制。
+    Get-ChildItem -LiteralPath $Source -Force | Copy-Item -Destination $Target -Recurse -Force
   }
 }
 

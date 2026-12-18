@@ -205,9 +205,11 @@ check('跨站 Origin 403', badOrigin.status === 403, JSON.stringify(badOrigin.bo
 const okOrigin = await rawRequest({ headers: { host: `127.0.0.1:${port}`, origin: `http://127.0.0.1:${port}` } })
 check('同源 Origin 放行', okOrigin.status === 200 && okOrigin.body?.ok === true, JSON.stringify(okOrigin.body)?.slice(0, 160))
 const originNoPort = await rawRequest({ headers: { host: `127.0.0.1:${port}`, origin: 'http://127.0.0.1' } })
-check('Origin 不带端口也放行（Edge 行为）', originNoPort.status === 200 && originNoPort.body?.ok === true, JSON.stringify(originNoPort.body)?.slice(0, 160))
+check('Origin 端口也必须严格一致（带 host 端口时无端口 Origin 403）', originNoPort.status === 403, JSON.stringify(originNoPort.body)?.slice(0, 160))
 const nullOrigin = await rawRequest({ headers: { host: '127.0.0.1', origin: 'null' } })
 check('Origin: null 403', nullOrigin.status === 403, JSON.stringify(nullOrigin.body)?.slice(0, 160))
+const wrongType = await rawRequest({ headers: { host: '127.0.0.1', 'content-type': 'text/plain' } })
+check('Content-Type 非 JSON 415', wrongType.status === 415 && wrongType.body?.error?.code === 'unsupported-media-type', JSON.stringify(wrongType.body)?.slice(0, 160))
 
 const getResponse = await rawRequest({ method: 'GET', headers: { host: '127.0.0.1' }, body: '' })
 check('GET 405', getResponse.status === 405, `${getResponse.status}`)

@@ -47,6 +47,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import wash
 from .curate import (_hamming, _ssim_arr, load_meta, load_rename_map,
                      record_excluded, write_csv)
 from .imgcache import ImageCache
@@ -168,6 +169,10 @@ def _parent_map(meta: dict[str, dict]) -> dict:
     """post_id -> parent_id（只含下载过的帖子；父帖没下载就当它是根）。"""
     out = {}
     for row in meta.values():
+        # parent 链只有 yande 的差分族语义；别的源（pawchive/danbooru）post_id 空间
+        # 与 yande 无关，混进来会把不同源的帖串成一族。
+        if not str(row.get("source") or "").lower().startswith("yande"):
+            continue
         pid, parent = _pid(row.get("post_id")), _pid(row.get("parent_id"))
         if pid is not None and parent is not None:
             out[pid] = parent
@@ -584,8 +589,21 @@ def _from_store(ds, store: dict, files: list[Path], params: dict) -> list[dict] 
     if not isinstance(want, list):
         return None
     rels = [_rel(ds, p) for p in files]
-    if sorted(want) != sorted(rels):
-        return None
+    if all(isinstance(item, str) for item in want):
+        if sorted(want) != sorted(rels):
+            return None
+    else:
+        # v0.3.1+: [rel, size, mtime_ns] —— 同名不同内容的图也能识别出变化。
+        have: list[list] = []
+        for p in files:
+            try:
+                st = p.stat()
+                have.append([_rel(ds, p), int(st.st_size), int(st.st_mtime_ns)])
+            except OSError:
+                return None
+        want_keys = [list(item[:3]) for item in want if isinstance(item, list)]
+        if sorted(have) != sorted(want_keys):
+            return None
     by_path = {rel: i for i, rel in enumerate(rels)}
 
     plans: list[dict] = []
@@ -757,7 +775,19 @@ def _finish(ds, files: list[Path], labels: list[str], plans: list[dict],
     def bucket_no(name: str) -> int:
         return int(name[4:]) if name[4:].isdigit() else 0
 
-    image_set = sorted(_rel(ds, files[i]) for plan in orders for i in plan["kept"])
+    # dry-run 记全量输入（下次 dry-run 还能复用）；apply 记 kept（搬完后工作集就只剩这些）。
+    if apply:
+        target_files = [files[i] for plan in orders for i in plan["kept"]]
+    else:
+        target_files = list(files)
+    image_set = []
+    for path in target_files:
+        try:
+            st = path.stat()
+            image_set.append([_rel(ds, path), int(st.st_size), int(st.st_mtime_ns)])
+        except OSError:
+            continue
+    image_set.sort()
     bucket_repeats = {name: items[0]["repeats"]
                       for name, items in sorted(by_bucket.items(),
                                                 key=lambda kv: bucket_no(kv[0]))}
@@ -825,6 +855,22 @@ def cmd_families(ds, apply: bool = False, work_set=None, phash_distance: int = 6
         if files:
             print("[families] 还没有成品图桶，先用 00_raw/ 当工作集")
     files = list(files)
+    if work_set is None and files:
+        # 保护切片（protect/）不参与差分分族：它们是配平曝光用的独立素材，
+        # 混进来会被改名成 diff<k>、破坏 makecfg 对保护桶的识别。
+        protect = wash.protect_bucket_names(wash.load_rules(ds))
+        skipped: dict[str, int] = {}
+        kept: list[Path] = []
+        for path in files:
+            name = path.parent.name.lower()
+            if name in protect:
+                skipped[name] = skipped.get(name, 0) + 1
+            else:
+                kept.append(path)
+        if skipped:
+            print("[families] 跳过保护桶：" + "、".join(
+                f"{name} {count} 张" for name, count in sorted(skipped.items())))
+            files = kept
     if not files:
         print(f"[families] 没有可处理的图片（{ds.root}）")
         return {"families": 0, "images_before": 0, "images_after": 0, "duplicates": 0,

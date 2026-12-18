@@ -25,11 +25,11 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .atomic import atomic_write_text, backup_broken
 
 STATE_NAME = "per_image.json"
 VERSION = 1
@@ -158,20 +158,8 @@ class State:
     def save(self) -> Path:
         self.data["updated_at"] = _now()
         self.data["version"] = VERSION
-        self.ds.pipe_dir.mkdir(parents=True, exist_ok=True)
         text = json.dumps(self.data, ensure_ascii=False, indent=2, sort_keys=True)
-        fd, tmp = tempfile.mkstemp(dir=str(self.ds.pipe_dir), prefix=".per_image.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(text + "\n")
-            os.replace(tmp, self.path)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except Exception:
-                pass
-            raise
-        return self.path
+        return atomic_write_text(self.path, text + "\n")
 
     # -- 查询 ----------------------------------------------------------
     @property
@@ -337,7 +325,7 @@ def hygiene(ds, key: str, default):
         return default
 
 
-def _snapshot_rows(ds, work_set=None, names=None) -> list[tuple[str, str]]:
+def _snapshot_rows(ds, work_set=None, names=None) -> list[tuple[str, str, str]]:
     """当前工作集里的 caption（只收已经存在的 txt）。
 
     `names` 给了就只取这些文件（按 stem 匹配）——fix-caption 只改一两张时不必整库复制。
@@ -348,12 +336,25 @@ def _snapshot_rows(ds, work_set=None, names=None) -> list[tuple[str, str]]:
         if not want:
             return []
     pairs = [(p, p.with_suffix(".txt")) for p in ds.work_images(work_set)]
-    return [(img.name, txt.read_text(encoding="utf-8", errors="replace"))
+    return [(ds.bucket_of(img) or "images", img.name,
+             txt.read_text(encoding="utf-8", errors="replace"))
             for img, txt in pairs
             if txt.exists() and (want is None or Path(img.name).stem in want)]
 
 
-def _same_as_latest(ds, rows: list[tuple[str, str]]) -> bool:
+def _snapshot_names(rows: list[tuple[str, str, str]]) -> dict[tuple[str, str], str]:
+    """(bucket, filename) -> snapshot filename; only cross-bucket stem clashes get a prefix."""
+    counts: dict[str, int] = {}
+    for _bucket, name, _text in rows:
+        counts[Path(name).stem] = counts.get(Path(name).stem, 0) + 1
+    out: dict[tuple[str, str], str] = {}
+    for bucket, name, _text in rows:
+        stem = Path(name).stem
+        out[(bucket, name)] = f"{stem}.txt" if counts[stem] == 1 else f"{bucket}__{stem}.txt"
+    return out
+
+
+def _same_as_latest(ds, rows: list[tuple[str, str, str]]) -> bool:
     """当前 caption 是否与最新那份快照逐字节相同（用来避免"没变也留一份"）。
 
     只比 `rows` 覆盖到的那些文件，**不要求**份数相等：按文件快照（`names=[...]`）时
@@ -362,10 +363,13 @@ def _same_as_latest(ds, rows: list[tuple[str, str]]) -> bool:
     latest = latest_snapshot(ds)
     if latest is None:
         return False
-    for name, text in rows:
+    names = _snapshot_names(rows)
+    for bucket, name, text in rows:
         try:
-            if (latest / f"{Path(name).stem}.txt").read_text(
-                    encoding="utf-8", errors="replace") != text:
+            snap = latest / names[(bucket, name)]
+            if not snap.exists():               # 兼容旧版扁平快照
+                snap = latest / f"{Path(name).stem}.txt"
+            if snap.read_text(encoding="utf-8", errors="replace") != text:
                 return False
         except OSError:
             return False
@@ -409,8 +413,9 @@ def snapshot_captions(ds, work_set=None, label: str = "", keep: int | None = Non
             dest = _snapshot_root(ds) / f"{stamp}-{n:02d}"
             n += 1
     dest.mkdir(parents=True, exist_ok=True)
-    for name, text in rows:
-        path = dest / f"{Path(name).stem}.txt"
+    names = _snapshot_names(rows)
+    for bucket, name, text in rows:
+        path = dest / names[(bucket, name)]
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(text)
     meta = {"at": _now(), "label": label, "files": len(rows)}
@@ -470,7 +475,10 @@ def caption_diff(ds, prev: Path | None, work_set=None, names=None,
             elif img.stem in before:
                 old_text = before[img.stem]
         if old_text is None and prev is not None:
-            snap = prev / f"{img.stem}.txt"
+            bucket = ds.bucket_of(img) or "images"
+            snap = prev / f"{bucket}__{img.stem}.txt"
+            if not snap.exists():
+                snap = prev / f"{img.stem}.txt"
             if snap.exists():
                 old_text = snap.read_text(encoding="utf-8", errors="replace")
         after = txt.read_text(encoding="utf-8", errors="replace") if txt.exists() else ""
@@ -529,6 +537,7 @@ def load_user_deleted(ds) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
+        backup_broken(path)
         return {"version": VERSION, "entries": []}
     if not isinstance(data, dict):
         return {"version": VERSION, "entries": []}
@@ -539,11 +548,9 @@ def load_user_deleted(ds) -> dict:
 
 def save_user_deleted(ds, data: dict) -> Path:
     path = user_deleted_path(ds)
-    ds.pipe_dir.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = _now()
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8")
-    return path
+    return atomic_write_text(
+        path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
 def user_deleted_names(ds) -> set[str]:
@@ -624,27 +631,27 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
     跨桶统计：成品图在哪个桶就算哪个桶，caption 与图同目录。
     """
     buckets = ds.bucket_dirs(work_set)
-    imgs: dict[str, str] = {}      # stem -> 文件名
+    imgs: dict[tuple[str, str], str] = {}      # (桶, stem) -> 文件名
     where: dict[str, str] = {}     # 文件名 -> 桶名
-    txts: dict[str, Path] = {}     # stem -> 路径
+    txts: dict[tuple[str, str], Path] = {}     # (桶, stem) -> 路径
     per_bucket: dict[str, dict] = {}
     for label, base in buckets:
         rows = [p for p in sorted(base.iterdir()) if p.is_file() and p.suffix.lower() in IMG_EXTS]
         if not rows:
             continue
         for p in rows:
-            imgs[p.stem] = p.name
+            imgs[(label, p.stem)] = p.name
             where[p.name] = label
         txt_rows = [p for p in sorted(base.glob("*.txt"))]
         for p in txt_rows:
-            txts[p.stem] = p
+            txts[(label, p.stem)] = p
         per_bucket[label] = {
             "dir": str(base),
             "images": len(rows),
             "captions": sum(1 for p in rows if p.with_suffix(".txt").exists()),
         }
-    missing_txt = sorted(name for stem, name in imgs.items() if stem not in txts)
-    orphan_txt = sorted(p.name for stem, p in txts.items() if stem not in imgs)
+    missing_txt = sorted(name for key, name in imgs.items() if key not in txts)
+    orphan_txt = sorted(p.name for key, p in txts.items() if key not in imgs)
     counts: list[int] = []
     total_token_counts: list[int] = []
     under: list[str] = []
@@ -655,8 +662,8 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
     duplicates: list[str] = []
     seen_text: dict[str, str] = {}
     protected = {str(x).strip().lower() for x in (protect_buckets or ()) if str(x).strip()}
-    for stem, path in txts.items():
-        if stem not in imgs:
+    for (bucket_label, _stem), path in txts.items():
+        if (bucket_label, _stem) not in imgs:
             continue
         try:
             text = path.read_text(encoding="utf-8")
@@ -680,8 +687,9 @@ def caption_health(ds, trigger: str = "", min_tags: int = 20, max_tags: int = 45
             over.append(path.name)
         if tags and tags[0].startswith("@") and any(ch.isspace() for ch in tags[0]):
             trigger_space.append(path.name)
-        if trigger and where.get(path.name, "").lower() not in protected:
-            if not body.startswith(trigger) or body.count(trigger) != 1:
+        if trigger and bucket_label.lower() not in protected:
+            # 按切分后的 tag 精确比对：`@foo_bar` 不能被 `@foo` 前缀命中。
+            if not tags or tags[0] != trigger or sum(1 for t in tags if t == trigger) != 1:
                 bad_trigger.append(path.name)
         prev = seen_text.get(body)
         if prev:

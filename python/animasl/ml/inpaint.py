@@ -42,9 +42,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import os
 import sys
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 import time
 
@@ -76,7 +78,10 @@ _guard_win32_platform()
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageFile
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+Image.MAX_IMAGE_PIXELS = None
 
 try:  # normal package import
     from .lama_arch import build_lama_manga
@@ -104,6 +109,15 @@ def _log(msg: str) -> None:
     print(f"[inpaint] {msg}", file=sys.stderr, flush=True)
 
 
+def _release_memory(exc: BaseException | None = None) -> None:
+    """Drop traceback frames, collect Python objects, then release CUDA cache."""
+    if exc is not None and exc.__traceback__ is not None:
+        traceback.clear_frames(exc.__traceback__)
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def _progress(done: int, total: int, msg: str) -> None:
     """Machine-readable progress line consumed by lib/run.js."""
     print("@@PROGRESS " + json.dumps({"done": done, "total": total, "msg": msg}, ensure_ascii=False),
@@ -111,10 +125,22 @@ def _progress(done: int, total: int, msg: str) -> None:
 
 
 def load_image(path: str) -> Image.Image:
-    img = Image.open(path)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-    return img
+    with Image.open(path) as img:
+        img.load()
+        mode = img.mode
+        if mode in ("I;16", "I;16B", "I;16L", "I;16N", "I", "F"):
+            arr = np.asarray(img)
+            if arr.dtype == np.uint16 or (arr.size and float(arr.max()) > 255.0):
+                mx = float(arr.max()) or 1.0
+                arr = (arr.astype(np.float32) * (255.0 / mx)).clip(0, 255).astype(np.uint8)
+            else:
+                arr = arr.astype(np.uint8)
+            return Image.fromarray(arr, mode="L").convert("RGB")
+        if mode in ("RGBA", "LA") or (mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(bg, rgba).convert("RGB")
+        return img.convert("RGB") if mode != "RGB" else img.copy()
 
 
 def load_mask(path: str, size: tuple[int, int], allow_resize: bool = False) -> np.ndarray:
@@ -124,7 +150,7 @@ def load_mask(path: str, size: tuple[int, int], allow_resize: bool = False) -> n
         if not allow_resize:
             # A silently resized mask erases the wrong pixels (and a small mask scaled up
             # can end up covering the whole image), so refuse unless asked explicitly.
-            raise SystemExit(
+            raise ValueError(
                 f"mask {m.size[0]}x{m.size[1]} does not match image {size[0]}x{size[1]}; "
                 "the mask must be at the same resolution as the image "
                 "(pass --allow-mask-resize to scale it with NEAREST anyway)"
@@ -288,7 +314,8 @@ class LamaInpainter:
         scale = max_run / float(max(h, w))
         nh, nw = max(self.pad_to, int(round(h * scale))), max(self.pad_to, int(round(w * scale)))
         small_img = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_AREA)
-        small_mask = cv2.resize(mask.astype(np.uint8), (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_NEAREST
+        small_mask = cv2.resize(mask.astype(np.uint8), (nw, nh), interpolation=interp) > 0
         pred = self._forward_crop(small_img, small_mask)
         return cv2.resize(pred, (w, h), interpolation=cv2.INTER_LANCZOS4)
 
@@ -334,7 +361,19 @@ class LamaInpainter:
                 mode = "tiled+downscale"
                 stats["downscaled_passes"] += 1
             else:
-                pred = self._forward_crop(crop_img, crop_mask)
+                try:
+                    pred = self._forward_crop(crop_img, crop_mask)
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                    if (not isinstance(exc, torch.cuda.OutOfMemoryError)
+                            and "out of memory" not in str(exc).lower()):
+                        raise
+                    _log("tile ran out of VRAM -> downscaling this crop")
+                    _release_memory(exc)
+                    pred = self._forward_downscaled(
+                        crop_img, crop_mask, max(512, max_run // 2),
+                    )
+                    mode = "tiled+downscale"
+                    stats["downscaled_passes"] += 1
             stats["passes"] += 1
             own = mask[y0:y1, x0:x1]
             sub = pred[y0 - cy0: y1 - cy0, x0 - cx0: x1 - cx0]
@@ -385,14 +424,18 @@ def parse_args(argv=None):
 
 
 def _save_output(out_path: str, result: np.ndarray, quality: int) -> None:
-    """Save one result atomically; PNG lossless, JPEG 4:4:4."""
+    """Save one result atomically; PNG/BMP lossless, JPEG 4:4:4, WebP."""
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     ext = os.path.splitext(out_path)[1].lower()
-    fmt = "JPEG" if ext in (".jpg", ".jpeg") else "PNG"
+    fmt = ("JPEG" if ext in (".jpg", ".jpeg") else
+           "WEBP" if ext == ".webp" else
+           "BMP" if ext == ".bmp" else "PNG")
     tmp = f"{out_path}.tmp"
     out_img = Image.fromarray(result, mode="RGB")
     if fmt == "JPEG":
         out_img.save(tmp, format=fmt, quality=int(quality), subsampling=0, optimize=True)
+    elif fmt == "WEBP":
+        out_img.save(tmp, format=fmt, quality=int(quality), method=4)
     else:
         out_img.save(tmp, format=fmt)
     os.replace(tmp, out_path)
@@ -475,6 +518,7 @@ def main(argv=None) -> int:
                 try:
                     src, image, mask = prefetch.result()
                 except Exception as exc:
+                    _release_memory(exc)
                     print(json.dumps({
                         "id": item_id, "image": item.get("image", ""),
                         "error": f"{type(exc).__name__}: {exc}",

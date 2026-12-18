@@ -8,7 +8,9 @@ Resolution order for every setting:  CLI flag > environment > bundle config file
 from __future__ import annotations
 
 import json
+import copy
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -63,16 +65,23 @@ def human_bytes(n: int) -> str:
     return f"{round(value)}B" if i == 0 else f"{value:.1f}{units[i]}" if value < 10 else f"{round(value)}{units[i]}"
 
 
-def runtime_dir() -> Path:
+def runtime_dir(home: str | Path | None = None) -> Path:
     """Heavy runtime state (ML venv, caches) -- kept out of the installed package.
 
-    Resolution: $ANIMASL_RUNTIME > <home>/.animasl > ~/.animasl
+    Resolution: $ANIMASL_RUNTIME > explicit home > $ANIMASL_HOME > platform default.
     """
     env = os.environ.get("ANIMASL_RUNTIME")
     if env:
         return Path(env)
-    home = os.environ.get("ANIMASL_HOME") or DEFAULTS["home"]
-    return Path(home) / ".animasl"
+    if home not in (None, ""):
+        return Path(home) / ".animasl"
+    env_home = os.environ.get("ANIMASL_HOME")
+    if env_home:
+        return Path(env_home) / ".animasl"
+    if sys.platform != "win32":
+        # POSIX 机器没有 E:/LoRA_Train；默认落到真正的用户目录，避免意外写到盘根。
+        return Path.home() / ".animasl"
+    return Path(DEFAULTS["home"]) / ".animasl"
 
 
 def runtime_config_file() -> Path:
@@ -151,6 +160,7 @@ DEFAULTS: dict[str, Any] = {
     "dedup": {
         "phash_distance": 4,
         "ssim_threshold": 0.995,
+        "mode": "fingerprint",
     },
     # makecfg v0.3：显存档位（8g/12g/24g）决定默认分辨率、TE Cache 与动态洗牌。
     # 8g 匹配本机 RTX 5060 8GB：默认 768px、TE Cache 开启；12g/24g 默认 1024px + 洗牌。
@@ -235,7 +245,8 @@ class Config:
     """Merged configuration for one animasl invocation."""
 
     def __init__(self, cli: dict | None = None) -> None:
-        data = dict(DEFAULTS)
+        # deepcopy：浅拷贝会让一次 Config 里对嵌套表的修改污染下一次实例。
+        data = copy.deepcopy(DEFAULTS)
         data = _deep_merge(data, _read_json(CONFIG_FILE))
         data = _deep_merge(data, _read_json(runtime_config_file()))
         data = _deep_merge(data, env_layer())
@@ -404,7 +415,7 @@ class Dataset:
             items = work_set if isinstance(work_set, (list, tuple, set)) else str(work_set).split(",")
             out: list[tuple[str, Path]] = []
             for raw in items:
-                text = str(raw).strip().strip("/\\")
+                text = str(raw).strip().rstrip("/\\")
                 if not text:
                     continue
                 path = Path(text)
@@ -488,8 +499,23 @@ def venv_has_package(py_path: str, package: str) -> bool:
     for sp in sp_dirs:
         if (sp / package).exists() or (sp / f"{package}.py").exists():
             return True
-        if any(sp.glob("*.pth")):
-            return True
+        # .pth 不是「有这个文件就算装了」：空文件、注释、`import site` 都很常见。
+        # 逐行解析路径项（相对路径按 site-packages 解析），只有指向的目录里真有
+        # 目标包时才认。
+        for pth in sp.glob("*.pth"):
+            try:
+                lines = pth.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                item = line.strip()
+                if not item or item.startswith("#") or item.startswith("import "):
+                    continue
+                target = Path(item)
+                if not target.is_absolute():
+                    target = sp / target
+                if (target / package).exists() or (target / f"{package}.py").exists():
+                    return True
     return False
 
 

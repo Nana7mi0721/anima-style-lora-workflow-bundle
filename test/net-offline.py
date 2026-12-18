@@ -75,14 +75,15 @@ check(
     " ".join(plain[:3]),
 )
 
-rich = net._curl_args(
-    make_session(proxy="http://127.0.0.1:7897", auth=("ReisenCCB", "kqMy6Qu94T2MRfQZGnmHYFQr"),
-                 ua="animasl-test/1", referer="https://danbooru.donmai.us/"),
-    60,
-    "https://danbooru.donmai.us/posts.json",
-)
-check("代理转成 -x", "-x" in rich and "http://127.0.0.1:7897" in rich)
-check("API key 用 -u", "-u" in rich and "ReisenCCB:kqMy6Qu94T2MRfQZGnmHYFQr" in rich)
+rich_session = make_session(proxy="http://127.0.0.1:7897",
+                            auth=("ReisenCCB", "kqMy6Qu94T2MRfQZGnmHYFQr"),
+                            ua="animasl-test/1", referer="https://danbooru.donmai.us/")
+rich = net._curl_args(rich_session, 60, "https://danbooru.donmai.us/posts.json")
+rich_cfg = net._curl_config(rich_session, "https://danbooru.donmai.us/posts.json")
+check("代理走 --config stdin（不进 argv）", "--config" in rich and "-x" not in rich
+      and "http://127.0.0.1:7897" in rich_cfg)
+check("API key 走 --config stdin（不进 argv）", "-u" not in rich
+      and "ReisenCCB:kqMy6Qu94T2MRfQZGnmHYFQr" in rich_cfg)
 check("自定义 curl UA 生效", "User-Agent: animasl-test/1" in rich)
 check("Referer 透传", "Referer: https://danbooru.donmai.us/" in rich)
 
@@ -111,14 +112,17 @@ with tempfile.TemporaryDirectory() as tmp:
         ("https://pawchive.pw/api/v1/posts", ("thumbSize", "__ddg1_"), ("ipb_member_id", "igneous")),
     ):
         args = net._curl_args(make_session(jar=jar), 60, host)
-        sent = args[args.index("-b") + 1] if "-b" in args else ""
+        cfg_text = net._curl_config(make_session(jar=jar), host)
+        sent = cfg_text if "cookie =" in cfg_text else ""
         check(
             f"{host.split('/')[2]} 只带自己的 cookie",
-            all(name in sent for name in wanted) and all(name not in sent for name in unwanted),
+            "-b" not in args and all(name in sent for name in wanted)
+            and all(name not in sent for name in unwanted),
             sent or "（没带 cookie）",
         )
 
-    check("无关主机完全不发 cookie", "-b" not in net._curl_args(make_session(jar=jar), 60, "https://cdn.donmai.us/x.jpg"))
+    check("无关主机完全不发 cookie", "-b" not in net._curl_args(make_session(jar=jar), 60, "https://cdn.donmai.us/x.jpg")
+          and "cookie =" not in net._curl_config(make_session(jar=jar), "https://cdn.donmai.us/x.jpg"))
 
     session = requests.Session()
     session.cookies.update(jar)
@@ -137,6 +141,24 @@ with tempfile.TemporaryDirectory() as tmp:
         "__ddg1_" in cdn_header and "ipb_member_id" not in cdn_header and "igneous" not in cdn_header,
         cdn_header,
     )
+
+    http_only = Path(tmp) / "httponly.txt"
+    http_only.write_text(
+        "#HttpOnly_.exhentai.org\tTRUE\t/\tFALSE\t1900000000\tipb_member_id\t777\n",
+        encoding="utf-8",
+    )
+    check("load_cookie_jar 剥 #HttpOnly_ 前缀并读入",
+          any(c.name == "ipb_member_id" and c.value == "777"
+              for c in net.load_cookie_jar(http_only)),
+          str(list(net.load_cookie_jar(http_only))))
+    check("load_cookies 同样剥 #HttpOnly_ 前缀",
+          net.load_cookies(http_only).get("ipb_member_id") == "777")
+
+check("Retry-After 数字秒生效", net.retry_after_seconds("7") == 7)
+check("Retry-After 上限 120 秒", net.retry_after_seconds("9999") == 120)
+check("Retry-After HTTP-date 被解析",
+      1 <= net.retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT") <= 120)
+check("Retry-After 坏值回落默认", net.retry_after_seconds("nonsense") == 5.0)
 
 print("[net-offline] 凭据优先级（设置页 > 环境变量）")
 saved = {key: os.environ.get(key) for key in ("DANBOORU_LOGIN", "DANBOORU_API_KEY")}

@@ -40,7 +40,10 @@ def _encode_phash(value: int | None) -> int | None:
 def _decode_phash(value: int | None) -> int | None:
     if value is None:
         return None
-    return int(value) & PHASH_MASK
+    try:
+        return int(value) & PHASH_MASK
+    except (TypeError, ValueError):
+        return None
 
 
 class ImageCache:
@@ -116,6 +119,16 @@ class ImageCache:
                 pass
             self._conn = None
             self.enabled = False
+            # 坏库（半截 SQLite / 版本不兼容）改名 .broken 后重建一次。
+            if not getattr(self, "_retried_broken", False):
+                self._retried_broken = True
+                try:
+                    if self.db_path.exists():
+                        broken = self.db_path.with_suffix(self.db_path.suffix + ".broken")
+                        self.db_path.replace(broken)
+                except OSError:
+                    pass
+                self.__init__(ds)
 
     # -- key helpers ----------------------------------------------------
     def _rel(self, path) -> str | None:
@@ -190,6 +203,13 @@ class ImageCache:
             return False
         try:
             with self._lock, self._conn:
+                # 只清同一 rel_path 的旧版本（size/mtime 已变），当前 key 交给 upsert。
+                self._conn.execute(
+                    "DELETE FROM image_features WHERE rel_path=? AND NOT (size=? AND mtime_ns=?)",
+                    (key[0], key[1], key[2]))
+                self._conn.execute(
+                    "DELETE FROM image_signatures WHERE rel_path=? AND NOT (size=? AND mtime_ns=?)",
+                    (key[0], key[1], key[2]))
                 self._conn.execute(
                     """
                     INSERT INTO image_features
@@ -241,37 +261,53 @@ class ImageCache:
                     if key is None:
                         continue
                     values = values or {}
-                    self._conn.execute(
-                        """
-                        INSERT INTO image_features
-                            (rel_path, size, mtime_ns, md5, width, height, phash,
-                             small_64x64_bytes)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(rel_path, size, mtime_ns) DO UPDATE SET
-                            md5=COALESCE(excluded.md5, image_features.md5),
-                            width=COALESCE(excluded.width, image_features.width),
-                            height=COALESCE(excluded.height, image_features.height),
-                            phash=COALESCE(excluded.phash, image_features.phash),
-                            small_64x64_bytes=COALESCE(excluded.small_64x64_bytes,
-                                                       image_features.small_64x64_bytes)
-                        """,
-                        (key[0], key[1], key[2], values.get("md5"),
-                         values.get("width"), values.get("height"),
-                         _encode_phash(values.get("phash")),
-                         values.get("small_64x64_bytes")),
-                    )
-                    if values.get("sig256") is not None:
+                    try:
+                        phash = values.get("phash")
+                        if phash is not None:
+                            _encode_phash(phash)
+                        self._conn.execute(
+                            "DELETE FROM image_features WHERE rel_path=? "
+                            "AND NOT (size=? AND mtime_ns=?)",
+                            (key[0], key[1], key[2]))
+                        self._conn.execute(
+                            "DELETE FROM image_signatures WHERE rel_path=? "
+                            "AND NOT (size=? AND mtime_ns=?)",
+                            (key[0], key[1], key[2]))
                         self._conn.execute(
                             """
-                            INSERT INTO image_signatures
-                                (rel_path, size, mtime_ns, sig256)
-                            VALUES (?, ?, ?, ?)
+                            INSERT INTO image_features
+                                (rel_path, size, mtime_ns, md5, width, height, phash,
+                                 small_64x64_bytes)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(rel_path, size, mtime_ns) DO UPDATE SET
-                                sig256=excluded.sig256
+                                md5=COALESCE(excluded.md5, image_features.md5),
+                                width=COALESCE(excluded.width, image_features.width),
+                                height=COALESCE(excluded.height, image_features.height),
+                                phash=COALESCE(excluded.phash, image_features.phash),
+                                small_64x64_bytes=COALESCE(
+                                    excluded.small_64x64_bytes,
+                                    image_features.small_64x64_bytes)
                             """,
-                            (key[0], key[1], key[2], values["sig256"]),
+                            (key[0], key[1], key[2], values.get("md5"),
+                             values.get("width"), values.get("height"),
+                             _encode_phash(phash),
+                             values.get("small_64x64_bytes")),
                         )
-                    rows += 1
+                        if values.get("sig256") is not None:
+                            self._conn.execute(
+                                """
+                                INSERT INTO image_signatures
+                                    (rel_path, size, mtime_ns, sig256)
+                                VALUES (?, ?, ?, ?)
+                                ON CONFLICT(rel_path, size, mtime_ns) DO UPDATE SET
+                                    sig256=excluded.sig256
+                                """,
+                                (key[0], key[1], key[2], values["sig256"]),
+                            )
+                        rows += 1
+                    except (TypeError, ValueError, sqlite3.Error):
+                        # 一条脏数据不能拖垮整批；事务继续写下一条。
+                        continue
             return rows
         except Exception:
             return 0

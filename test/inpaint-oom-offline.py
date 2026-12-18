@@ -86,6 +86,27 @@ out = make_inpainter(retry)._forward_crop(image, mask)
 check(retry.calls == 2 and out.shape == (16, 16, 3),
       f"非 OOM 的 autocast 错误仍会重试 fp32（calls={retry.calls}, shape={out.shape}）")
 
+# tiled 分支单 crop 仍 OOM 时，必须清显存并降级 downscale，而不是整张图失败
+tiled_obj = make_inpainter(None)
+tiled_obj.load_seconds = 0.0
+tiled_obj._forward_crop = lambda _img, _mask: (_ for _ in ()).throw(
+    torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1.00 GiB"))
+downscale_calls = []
+
+
+def _fake_downscale(img, mask, max_run):
+    downscale_calls.append(max_run)
+    return np.zeros_like(img)
+
+
+tiled_obj._forward_downscaled = _fake_downscale
+tiled_out, tiled_mode, tiled_stats = tiled_obj.inpaint(
+    image, mask, tile=64, margin=8, max_run=512, full_limit_px=0)
+check(tiled_mode == "tiled+downscale" and tiled_stats["downscaled_passes"] == 1,
+      f"tiled 单 crop OOM -> tiled+downscale（{tiled_mode}/{tiled_stats}）")
+check(downscale_calls == [512], f"降级目标 max_run=max(512, 512//2)（{downscale_calls}）")
+check(tiled_out.shape == image.shape, "降级后仍返回原尺寸结果")
+
 print("")
 if errors:
     print(f"[inpaint-oom-offline] {passed} 项通过，{len(errors)} 项失败：")

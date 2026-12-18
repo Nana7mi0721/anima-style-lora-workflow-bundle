@@ -229,8 +229,22 @@ try:
     net.get_json = empty_batch
     enrich.lookup = single
     got = enrich.lookup_many(object(), ["a" * 32, "b" * 32], batch_size=20)
-    check(len(calls) == 1 and len(got) == 2 and sorted(got) == ["a" * 32, "b" * 32],
-          "batch 端点返回空时回退逐条 md5 查询")
+    check(len(calls) == 1 and got == {},
+          "batch 端点返回合法空列表 [] 时不再退化成逐条单查")
+
+    def failing_batch(_s, _url, params=None):
+        calls.append("error")
+        raise RuntimeError("network down")
+
+    net.get_json = failing_batch
+    calls.clear()
+    failed = False
+    try:
+        enrich.lookup_many(object(), ["c" * 32, "d" * 32], batch_size=20)
+    except RuntimeError:
+        failed = True
+    check(failed and calls == ["error"],
+          "batch 网络异常原样抛出，不放大成 40 次单查")
 finally:
     net.get_json = original_get
     enrich.lookup = original_lookup

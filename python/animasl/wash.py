@@ -286,7 +286,7 @@ DEFAULT_RULES: dict = {
     # 指南 §3.1：实测成品是纯标签串，混排自然语言「可选，非默认」。要保留来源 caption 里
     # 的散文尾巴（空间布局/光照方向/材质氛围）就在这里改 true。
     "keep_natural_language": False,
-    # 评级词是否丢弃（默认 False 保留；若 Anima Tagger 产出的 explicit/nsfw/safe/sensitive 不需要，
+    # 评级词是否丢弃（默认 False 保留；若自动打标产出的 explicit/nsfw/safe/sensitive 不需要，
     # 可在 wash_rules.json 设 true 或传 --drop-rating）
     "drop_rating_tags": False,
     # 双通道（Qwen3 + T5）都是 512 token；标签数上限只是第一道闸，这里按文本估算兜底。
@@ -701,17 +701,21 @@ def canonical_form(tag: str, rules: dict, td) -> str:
 def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
               report: dict | None = None, drop_extra: set[str] | None = None,
               drop_chars: dict[str, int] | None = None,
-              manual_removed: set[str] | None = None) -> list[str]:
+              manual_removed: set[str] | None = None,
+              explicit_tags: list[str] | None = None) -> list[str]:
     """`manual_removed` = 这张图被人工删掉的标签（调用方从 state 与本轮 removed 并起来）：
-    只用于**拦掉蕴含规则**（§7.3 的 multicolored hair），不阻止图源里真实存在的标签。"""
+    在别名展开和颜色降级后再拦截一次（避免别名/降级绕过手删名单），并继续用于
+    **拦掉蕴含规则**（§7.3 的 multicolored hair）。`explicit_tags` 是本轮用户明确
+    要求补入的标签，可覆盖手删名单；落盘成功后由调用方清理该标签的黑名单记录。"""
     rep = report if report is not None else {}
     dropped: list[dict] = rep.setdefault("dropped", [])
     unknown: list[str] = rep.setdefault("unknown", [])
+    blocked = {normalize_tag(str(t)) for t in (manual_removed or ()) if str(t).strip()}
     seen: set[str] = set()
     out: list[str] = []
     trig_cmp = trigger.strip().lstrip("@").lower() if trigger else ""
 
-    def emit(raw: str, allow_alias: bool = True) -> None:
+    def emit(raw: str, allow_alias: bool = True, explicit: bool = False) -> None:
         """处理单个标签。别名**先于** drop_exact 展开——否则 `topless`→`breasts out`、
         `smiling`→`smile` 这类"换现行形"的规则永远走不到（标签会先被当 banned 丢掉）。"""
         tag = normalize_tag(raw)
@@ -724,7 +728,7 @@ def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
             target = rules["aliases"].get(tag)
             if isinstance(target, (list, tuple)):      # §7.2 `bikini pull` 拆成两个现行标签
                 for one in target:
-                    emit(one, allow_alias=False)
+                    emit(one, allow_alias=False, explicit=explicit)
                 return
             if target:
                 tag = target
@@ -739,6 +743,9 @@ def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
             dropped.append({"tag": tag, "why": "malformed-symbol"})
             return
         tag = downgrade_color(tag, rules)
+        if tag in blocked and not explicit:
+            dropped.append({"tag": tag, "why": "manual-removed"})
+            return
         if td is not None:
             # 水印区标签：图已被去字工具修补过 ⇒ 那片像素没了，再写就是幻觉（§8.1 决策树）
             if drop_extra and tag in drop_extra:
@@ -762,7 +769,7 @@ def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
                 canon = canonical_form(tag, rules, td)
                 if canon:
                     dropped.append({"tag": tag, "why": f"normalized-to({canon})"})
-                    emit(canon, allow_alias=False)
+                    emit(canon, allow_alias=False, explicit=explicit)
                     return
             unknown.append(tag)
             if rules.get("unknown_policy") == "drop":
@@ -776,12 +783,14 @@ def wash_tags(raw_tags: list[str], rules: dict, td, trigger: str = "",
 
     for raw in raw_tags:
         emit(raw)
+    for raw in explicit_tags or []:
+        emit(raw, explicit=True)
 
     out = fold_pairs(out, rules)
     out, implied_dropped = apply_implication(out, td, rules) if td is not None else (out, [])
     for t in implied_dropped:
         dropped.append({"tag": t, "why": "implied-by-child"})
-    out = add_implied(out, rules, manual_removed)
+    out = add_implied(out, rules, blocked)
 
     seen = set()
     deduped = []
@@ -839,7 +848,8 @@ def filter_prose(nlp: str, rules: dict, td, dropped: list[dict] | None = None) -
         if not p:
             continue
         key = _prose_key(p)
-        if key in gone or key in rules["drop_exact"] or is_negative(key, rules, td):
+        single_word = len(key.split()) <= 1
+        if key in gone or key in rules["drop_exact"] or (single_word and is_negative(key, rules, td)):
             continue
         if td is not None and key not in rules.get("category_keep", ()):
             rec = td.record(lookup_key(key)) or {}
@@ -969,8 +979,20 @@ def caption_token_counter(cfg):
     return _estimate, "estimate", path
 
 
+def _token_budget_limits(rules: dict) -> tuple[int, int]:
+    limit = max(1, int(rules.get("max_caption_tokens", 512) or 512))
+    try:
+        ratio = float(rules.get("token_warn_ratio", 0.9))
+    except (TypeError, ValueError):
+        ratio = 0.9
+    ratio = max(0.0, min(1.0, ratio))
+    return limit, min(limit, max(0, int(limit * ratio)))
+
+
 def token_budget_stats(ds, work_set=None) -> dict:
     """Scan all captions and report the token-budget picture for preflight."""
+    rules = load_rules(ds)
+    limit, warn_at = _token_budget_limits(rules)
     counter, source, tokenizer = caption_token_counter(ds.cfg)
     files = ds.work_images(work_set) or ds.raw_images()
     rows: list[tuple[int, str]] = []
@@ -985,15 +1007,16 @@ def token_budget_stats(ds, work_set=None) -> dict:
         count, _ = counter(text)
         rows.append((count, image.name))
     rows.sort(key=lambda item: item[0], reverse=True)
-    limit = 512
     return {
         "source": source,
         "tokenizer": tokenizer,
         "count": len(rows),
         "max": rows[0][0] if rows else 0,
         "max_file": rows[0][1] if rows else "",
+        "limit": limit,
+        "warn_at": warn_at,
         "over": [name for count, name in rows if count > limit],
-        "near": [name for count, name in rows if 450 < count <= limit],
+        "near": [name for count, name in rows if warn_at < count <= limit],
     }
 
 
@@ -1025,18 +1048,21 @@ def validate(line: str, rules: dict, tag_count: int, td=None,
         issues.append("escaped-parenthesis")
     # 剥掉首位 `@trigger` 再查下划线，避免 `@mignon_doujin` 这类合法下划线触发词误报 underscore-form
     body_for_us = re.sub(r"^@\S+(?:\s*,\s*|$)", "", tag_part)
-    if re.search(r"\w_\w", body_for_us.replace("score_", "")):
+    underscore_parts = [
+        part for part in body_for_us.split(",")
+        if normalize_tag(part.strip()) not in _SYMBOL_TAGS
+    ]
+    if re.search(r"\w_\w", ", ".join(underscore_parts).replace("score_", "")):
         issues.append("underscore-form")
     if tag_count < int(rules.get("min_tags", 20)):
         issues.append(f"too-few-tags({tag_count})")
     if tag_count > int(rules.get("max_tags", 45)):
         issues.append(f"too-many-tags({tag_count})")
-    limit = int(rules.get("max_caption_tokens", 512) or 512)
+    limit, warn_at = _token_budget_limits(rules)
     if token_counter is not None:
         estimate, token_source = token_counter(line)
     else:
         estimate, token_source = estimate_token_count(line), "estimate"
-    warn_at = int(rules.get("token_warn_tokens", 450) or 450)
     if estimate > limit:
         name = "token-overflow" if token_source == "tokenizer" else "token-budget"
         issues.append(f"{name}({estimate}>{limit})")
@@ -1286,8 +1312,6 @@ def audit_caption(text: str, rules: dict, td=None, patched: bool = False) -> lis
     for t in names:
         if t.startswith("@"):
             continue
-        if t in rules.get("category_keep", ()) or t in rules.get("descriptor_whitelist", ()):
-            continue
         if t in (rules.get("scene_text_tags") or ()):
             continue                       # 画面文字元素（speech bubble / sound effects）永不当水印残留
         if t in rules.get("watermark_tags", ()) and not patched:
@@ -1301,6 +1325,8 @@ def audit_caption(text: str, rules: dict, td=None, patched: bool = False) -> lis
         al = rules.get("aliases", {}).get(t)
         if al is not None and al != t:     # 自映射别名不算残留（曾经表里混进过一条）
             residue.append(f"{t}->" + "+".join(al) if isinstance(al, list) else f"{t}->{al}")
+            continue
+        if t in rules.get("category_keep", ()) or t in rules.get("descriptor_whitelist", ()):
             continue
         if td is not None:
             cat = (td.record(lookup_key(t)) or {}).get("category")
@@ -1358,14 +1384,17 @@ def _patched_images(ds, rmap: dict) -> set[str]:
     if not path.exists():
         return out
     old2new = {str(r.get("old_name") or ""): str(r.get("new_name") or "") for r in rmap.values()}
-    for r in csv.DictReader(open(path, encoding="utf-8", newline="")):
-        if str(r.get("decision") or "").strip() != "patch":
-            continue
-        old = str(r.get("file") or "").strip()
-        if old:
-            out.add(old)                      # 没跑过 rename 的数据集直接按名字对
-            if old2new.get(old):
-                out.add(old2new[old])
+    with open(path, encoding="utf-8", newline="") as fh:
+        for r in csv.DictReader(fh):
+            # 以实际写盘结果为准：decision=patch 只说明“计划修补”，若修补失败
+            # patched=0，像素还在，标签不能丢。老报告没有 patched 列时同样不算。
+            if str(r.get("patched") or "").strip().lower() not in ("1", "true", "yes"):
+                continue
+            old = str(r.get("file") or "").strip()
+            if old:
+                out.add(old)                      # 没跑过 rename 的数据集直接按名字对
+                if old2new.get(old):
+                    out.add(old2new[old])
     return out
 
 
@@ -1506,7 +1535,8 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
             # 归属：这个标签是图源带的（A）还是既有 caption 带的（C）？两边都有 = 无冲突
             set_a = {normalize_tag(t) for t in tags_a}
             set_c = {normalize_tag(t) for t in tags_c}
-            prov = {t: ("A" if t in set_a else "C" if t in set_c else "")
+            prov = {t: ("AC" if t in set_a and t in set_c else
+                        "A" if t in set_a else "C" if t in set_c else "")
                     for t in merged}
             merged = _provenance_prefer(merged, prov, prefer, rep.setdefault("dropped", []))
         nlp_c = filter_prose(nlp_c, rules, td, rep.get("dropped"))
@@ -1531,6 +1561,8 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
                 origin=origin, patched=bool(f.name in patched),
                 history={"what": "wash", "tags": rep.get("tag_count", 0)},
             )
+            if refresh_source:
+                st.clear_manual_removed(f.name)
 
         rows.append({
             "file": f.name, "bucket": ds.bucket_of(f), "origin": origin,
@@ -1578,7 +1610,7 @@ def cmd_wash(ds, apply: bool = False, trigger: str = "", rules_over: dict | None
         if pct >= 0.5:
             if non_booru_only:
                 print("        当前数据来源为 pawchive/本地导入，天然无 booru 标签（enrich 命中率通常仅 0~8%）："
-                      "建议直接走自动打标器（Anima Tagger）或视觉复核，不必反复重跑 enrich；"
+                      "建议直接走原生 autotag（如 PixAI Tagger v1.0）或视觉复核，不必反复重跑 enrich；"
                       "如不想每轮提示可在 wash_rules.json 设 ignore_a_none_warning=true。")
             else:
                 print("        补 A 源两条路：① `enrich`（按文件 md5 反查 danbooru 原帖；"
@@ -1717,7 +1749,8 @@ def cmd_apply_review(ds, payload: str | Path, apply: bool = True, trigger: str =
             tags = [t for t in tags if normalize_tag(t) not in gone]
         rep: dict = {}
         blocked = gone | {normalize_tag(t) for t in st.manual_removed(picture.name)}
-        merged = wash_tags(tags + add, rules, td, file_trigger, rep, manual_removed=blocked)
+        merged = wash_tags(tags, rules, td, file_trigger, rep,
+                           manual_removed=blocked, explicit_tags=add)
         line = assemble(merged, nlp or item.get("nlp", ""), rules)
         if apply:
             txt.write_text(line, encoding="utf-8", newline="\n")
@@ -1726,6 +1759,13 @@ def cmd_apply_review(ds, payload: str | Path, apply: bool = True, trigger: str =
                       history={"what": "apply-review", "tags": rep.get("tag_count", 0)})
             if drop:
                 st.note_manual_removed(picture.name, drop)
+            if add:
+                written = {normalize_tag(t) for t in merged}
+                landed = {normalize_tag(t) for t in add if normalize_tag(t) in written}
+                release = [t for t in st.manual_removed(picture.name)
+                           if normalize_tag(t) in landed]
+                if release:
+                    st.clear_manual_removed(picture.name, release)
         updated += 1
     if apply and updated:
         st.save()
@@ -1928,7 +1968,8 @@ def _set_caption_one(ds, name: str, add: str, remove: str, set_text: str, trigge
         blocked = gone | {normalize_tag(t) for t in st.manual_removed(hit.name)}
         pre_set = {normalize_tag(t) for t in tags if not t.strip().startswith("@") and normalize_tag(t)}
         add_set = {normalize_tag(t) for t in extra if normalize_tag(t)}
-        merged = wash_tags(tags + extra, rules, td, file_trigger, rep, manual_removed=blocked)
+        merged = wash_tags(tags, rules, td, file_trigger, rep,
+                           manual_removed=blocked, explicit_tags=extra)
         line = assemble(merged, nlp, rules)
         post_set = {normalize_tag(t) for t in merged if not t.strip().startswith("@") and normalize_tag(t)}
         side_dropped = sorted(pre_set - post_set - gone)
@@ -1987,6 +2028,7 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
     td = dicts.load(ds.cfg)
     token_counter, token_source, tokenizer_path = caption_token_counter(ds.cfg)
     trigger = resolve_trigger(ds, trigger)
+    trigger_token = normalize_tag(trigger if trigger.startswith("@") else "@" + trigger) if trigger else ""
     files = ds.work_images(work_set) or ds.raw_images()
     if sample and sample > 0 and len(files) > sample:
         step = max(1, len(files) // sample)
@@ -2015,16 +2057,16 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
             issues.append("missing-caption")
         # mignon D1：校验触发词不能含空格（含空格会导致训练器隐形分裂成两个触发词）
         if text and not protected:
-            first_tok = tags[0].strip() if tags else ""
-            if (trigger and any(ch.isspace() for ch in trigger)) or (
+            first_tok = normalize_tag(tags[0]) if tags else ""
+            if (trigger and any(ch.isspace() for ch in trigger_token)) or (
                 first_tok.startswith("@") and any(ch.isspace() for ch in first_tok)
             ):
                 issues.append(f"trigger-has-space({first_tok or trigger})")
         if text and trigger and not protected:
-            body = text.strip()
-            if not body.startswith(trigger):
+            norm_tags = [normalize_tag(t) for t in tags]
+            if not norm_tags or norm_tags[0] != trigger_token:
                 issues.append("trigger-not-first")
-            elif body.count(trigger) != 1:
+            elif sum(1 for t in norm_tags if t == trigger_token) != 1:
                 issues.append("trigger-twice")
         if text:
             extra = audit_caption(text, rules, td, patched=f.name in patched)
@@ -2100,12 +2142,13 @@ def cmd_verify(ds, online: bool = False, sample: int = 0, trigger: str = "",
         token_counts.append((count, f.name))
     if token_counts:
         token_counts.sort(reverse=True)
-        over = [name for count, name in token_counts if count > 512]
-        near = [name for count, name in token_counts if 450 < count <= 512]
+        limit, warn_at = _token_budget_limits(rules)
+        over = [name for count, name in token_counts if count > limit]
+        near = [name for count, name in token_counts if warn_at < count <= limit]
         label = (f"Qwen3 tokenizer（{tokenizer_path}）" if token_source == "tokenizer"
                  else "字符/词数估算（未找到 Qwen3 tokenizer）")
         print(f"[verify] token 预算：{label}；最长 {token_counts[0][0]}"
-              f"（{token_counts[0][1]}）；>512 {len(over)} 张；>450 {len(near)} 张")
+              f"（{token_counts[0][1]}）；>{limit} {len(over)} 张；>{warn_at} {len(near)} 张")
         if token_source != "tokenizer":
             print("         -> 把 Qwen3 tokenizer（tokenizer.json / tokenizer_config.json / "
                   "vocab.json / merges.txt）放到 <models_dir>/text_encoders/<模型>/ 可精确校验")

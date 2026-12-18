@@ -127,8 +127,10 @@ def pick_pixiv(posts: list[dict], our_name: str, page: int,
     其余一律返回 None，由调用方记成 `pixiv-ambiguous` / `pixiv-none`。
     """
     base = Path(our_name).name.lower()
+    our_pixiv = pixiv_of(our_name)
     for post in posts:
-        if _src_base(post) == base:
+        src = _src_base(post)
+        if src == base or (our_pixiv is not None and pixiv_of(src) == our_pixiv):
             return post, "pixiv-source"
     if len(posts) == 1 and page == 0:
         post = posts[0]
@@ -208,14 +210,17 @@ def lookup_many(s, md5s: list[str], batch_size: int = MD5_BATCH) -> dict[str, di
             if post is not None:
                 found[chunk[0]] = post
             continue
-        data: Any = None
         try:
             data = net.get_json(s, DANBOORU_API,
                                 {"tags": "md5:" + ",".join(chunk), "limit": 200})
         except Exception:
-            data = None
-        if not isinstance(data, list) or not data:
-            for md5 in chunk:                 # endpoint returned nothing/unsupported
+            # 网络异常不能悄悄退化成功 40 次单查——那会把一次失败放大成 40 倍请求。
+            raise
+        if isinstance(data, list) and not data:
+            # 合法空列表：这批 md5 在 danbooru 上确实都不存在，直接跳过。
+            continue
+        if not isinstance(data, list):
+            for md5 in chunk:
                 post = lookup(s, md5)
                 if post is not None:
                     found[md5] = post
@@ -406,11 +411,11 @@ def _md5_pending_indices(imgs: list[Path], start: int, md5s: list[str],
 
 def cmd_enrich(ds, limit: int = 0, apply: bool = False, force: bool = False,
                sleep: float = SLEEP, no_pixiv: bool = False) -> dict:
-    root = curate.working_dir(ds)
-    imgs = sorted(p for p in root.iterdir()
-                  if p.is_file() and p.suffix.lower() in IMG_EXT) if root.exists() else []
+    # 成品图在 images/clean/watermark 等图桶里时，只扫 00_raw 会整批跳过。
+    imgs = sorted(ds.work_images() or ds.raw_images(), key=lambda p: p.name)
+    work_label = ("图桶" if imgs and imgs[0].parent != ds.raw_dir else "00_raw")
     if not imgs:
-        print(f"[enrich] {root.name}/ 里没有图片：先 fetch 或 import")
+        print("[enrich] 工作集里没有图片：先 fetch 或 import")
         return {"rows": [], "hit": 0, "miss": 0, "skipped": 0, "queried": 0,
                 "written": 0, "by_md5": 0, "by_pixiv": 0, "by_yande": 0,
                 "by_source": {k: {"queried": 0, "hit": 0} for k in SOURCE_KEYS},
@@ -420,7 +425,7 @@ def cmd_enrich(ds, limit: int = 0, apply: bool = False, force: bool = False,
     meta = curate.load_meta(ds)
     s = net.danbooru_session(ds.cfg)
     authed = bool(getattr(s, "auth", None))
-    print(f"[enrich] {len(imgs)} 张（工作集 {root.name}/）  "
+    print(f"[enrich] {len(imgs)} 张（工作集 {work_label}）  "
           f"auth={'yes' if authed else 'ANONYMOUS'}  proxy={net.proxy_label()}  "
           f"mode={'apply' if apply else 'DRY-RUN（只查不写）'}"
           f"{'' if no_pixiv else '  fallback=pixiv_id'}")

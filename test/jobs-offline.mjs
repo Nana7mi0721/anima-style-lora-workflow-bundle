@@ -83,6 +83,9 @@ const savedQuick = savedJobs.find((row) => row.runId === quick.runId)
 check(Boolean(savedQuick), 'jobs.json 写入了本次 runId')
 check(savedQuick?.pid === quick.pid && savedQuick?.running === false && savedQuick?.ok === true,
   `jobs.json 记录 PID/状态（${JSON.stringify(savedQuick ?? null)}）`)
+check(savedQuick?.exitCode === 0, `jobs.json 记录真实 exitCode=0（${savedQuick?.exitCode}）`)
+const zeroTail = await collect(runtime, quick, { waitMs: 0, tail: 0 })
+check(Array.isArray(zeroTail.log) && zeroTail.log.length === 0, 'tail:0 返回空日志数组')
 
 // ---- 取消：anima_job cancel:true 终止进程树 ----------------------------------
 const long = start(runtime, [worker, 'long'], { python: process.execPath, timeoutMs: 60000 })
@@ -128,6 +131,7 @@ writeJobs(deadDir, [{
 hydrateJobs({ config: () => ({ ...runtime.config(), runtimeDir: deadDir }) })
 const dead = lookup('anima-99999')
 check(dead && dead.running === false && dead.ok === false, '重启恢复：死 PID 标记为未运行')
+check(dead?.exitCode === undefined, `exitCode:null 不会被 Number(null) 误读成 0（${dead?.exitCode}）`)
 check(/宿主重启|进程/.test(dead?.error ?? ''), `死 PID 给出失联说明（${dead?.error ?? '无'}）`)
 let deadSaved = []
 try {
@@ -146,6 +150,20 @@ hydrateJobs({ config: () => ({ ...runtime.config(), runtimeDir: aliveDir }) })
 const alive = lookup('anima-100000')
 check(alive && alive.running === true && typeof alive.cancel === 'function',
   '重启恢复：活 PID 继续 running 且可取消')
+
+// cancelOnAbort:false：轮询被中止只停止等待，不杀后台进程
+const detachedLike = start(runtime, [worker, 'long'], { python: process.execPath, timeoutMs: 60000 })
+await sleep(300)
+const controller = new AbortController()
+const poll = collect(runtime, detachedLike, {
+  waitMs: 1, tail: 5, signal: controller.signal, cancelOnAbort: false,
+})
+setTimeout(() => controller.abort(), 100)
+const pollResult = await poll
+check(pollResult.running === true && isPidAlive(detachedLike.pid),
+  'cancelOnAbort:false 中止轮询不杀后台进程')
+detachedLike.cancel?.()
+await detachedLike.done
 
 rmSync(home, { recursive: true, force: true })
 console.log(errors.length === 0
